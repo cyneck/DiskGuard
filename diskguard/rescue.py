@@ -59,12 +59,17 @@ STATUS_LABELS = {
 
 
 class RescueError(SystemExit):
-    """带错误码的退出。错误码表见 PRD 7.3，新增码必须同步文档。"""
+    """带错误码的退出。错误码表见 PRD 7.3，新增码必须同步文档。
+
+    注意：基类 SystemExit 的 `.code` 会被构造参数覆盖成整段消息，所以
+    错误码另存为 `err_code`。曾经 `.code` 读到的是消息文本，前端拿它当
+    错误码展示，排查时会误判。
+    """
 
     def __init__(self, code, message):
-        self.code = code
-        self.message = message
         super().__init__(f"错误 [{code}]: {message}")
+        self.err_code = code
+        self.message = message
 
 
 def fail(code, message):

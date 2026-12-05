@@ -91,7 +91,7 @@ class JobManager:
             job.state = "error"
             job.log.extend(str(e).splitlines())
             job.error = str(e).splitlines()[0]
-            audit(f"JOB {job.id} RESCUE {e.code}")
+            audit(f"JOB {job.id} RESCUE {e.err_code}")
         except ScanCancelled as e:
             job.state = "cancelled"
             job.log.append(str(e))
@@ -1066,7 +1066,7 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 return self.send_json(rescue.image_state(image))
             except rescue.RescueError as e:
-                return self.send_json({"error": str(e), "code": e.code}, 400)
+                return self.send_json({"error": str(e), "code": e.err_code}, 400)
         if u.path == "/api/audit":
             n = int(q.get("n", ["50"])[0])
             if not os.path.exists(AUDIT_LOG):
@@ -1271,7 +1271,7 @@ class Handler(BaseHTTPRequestHandler):
                 try:
                     return self.send_json({"text": rescue_text(rescue.cmd_image, ns)})
                 except rescue.RescueError as e:
-                    return self.send_json({"error": str(e), "code": e.code}, 400)
+                    return self.send_json({"error": str(e), "code": e.err_code}, 400)
 
             if u.path == "/api/job/rescue-image":
                 dev, allow_file = _rescue_source(b)
@@ -1312,7 +1312,7 @@ class Handler(BaseHTTPRequestHandler):
                                            "loop": rec.get("loop"),
                                            "fstype": rec.get("fstype")})
                 except rescue.RescueError as e:
-                    return self.send_json({"error": str(e), "code": e.code}, 400)
+                    return self.send_json({"error": str(e), "code": e.err_code}, 400)
                 except SystemExit as e:
                     return self.send_json({"error": str(e)}, 400)
 
@@ -1327,7 +1327,7 @@ class Handler(BaseHTTPRequestHandler):
                 try:
                     text = rescue_text(rescue.cmd_inspect, ns)
                 except rescue.RescueError as e:
-                    return self.send_json({"error": str(e), "code": e.code}, 400)
+                    return self.send_json({"error": str(e), "code": e.err_code}, 400)
                 except SystemExit as e:
                     return self.send_json({"error": str(e)}, 400)
                 st = rescue.image_state(image)
@@ -1366,7 +1366,7 @@ class Handler(BaseHTTPRequestHandler):
                     text = rescue_text(rescue.cmd_report,
                                        rescue_args(image=img, out=out, json=None))
                 except rescue.RescueError as e:
-                    return self.send_json({"error": str(e), "code": e.code}, 400)
+                    return self.send_json({"error": str(e), "code": e.err_code}, 400)
                 report = ""
                 if os.path.exists(out):
                     with open(out) as f:

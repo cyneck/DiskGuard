@@ -1506,7 +1506,8 @@ function pollRescue(jid){
       $('r-msg').textContent='镜像中 · '+d.state+' · 输出 '+(d.log||[]).length+' 行（进度取自 map）';
       reloadCoverage();
       if(d.state!=='running'){
-        clearInterval(RTIMER);RTIMER=null;RJID=null;$('r-cancel').disabled=true;
+        clearInterval(RTIMER);RTIMER=null;RJID=null;
+        $('r-cancel').disabled=true;$('r-image').disabled=false;
         if(d.error)$('r-msg').textContent='错误: '+d.error;
         else $('r-msg').textContent=d.state==='cancelled'
           ? '镜像已中止，进度已保存，再次点击会续传'
@@ -1521,13 +1522,32 @@ function pollRescue(jid){
 }
 $('r-image').onclick=async()=>{
   if(!$('g-dev').value){$('r-msg').textContent='请先在顶栏选择磁盘';return}
-  $('r-msg').textContent='提交镜像任务 ...';
+  // 先跑一次 DRY-RUN：目标写回源盘 / 系统盘 / 空间不足这些问题在这里就拦下，
+  // 不要让用户等到任务失败才发现。通过后不再让用户点第二次。
+  $('r-image').disabled=true;
+  $('r-msg').textContent='预检中 ...';
+  try{
+    const pre=await api('/api/rescue/preview',{method:'POST',body:JSON.stringify({
+      device:$('g-dev').value, to:$('r-dir').value})});
+    $('r-log').classList.remove('hidden');
+    $('r-log').textContent=pre.text||'';
+    $('r-msg').textContent='预检通过，开始镜像 ...';
+  }catch(e){
+    $('r-log').classList.remove('hidden');
+    $('r-log').textContent=e.message;
+    $('r-msg').textContent='预检未通过，未开始镜像';
+    $('r-image').disabled=false;
+    return;
+  }
   try{
     const d=await api('/api/job/rescue-image',{method:'POST',body:JSON.stringify({
       device:$('g-dev').value, to:$('r-dir').value})});
-    $('r-log').textContent='任务已提交: '+d.job;
     pollRescue(d.job);
-  }catch(e){$('r-msg').textContent='错误: '+e.message}
+    $('r-msg').textContent='镜像任务已提交';
+  }catch(e){
+    $('r-msg').textContent='错误: '+e.message;
+    $('r-image').disabled=false;
+  }
 };
 $('r-cancel').onclick=async()=>{
   try{
