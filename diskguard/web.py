@@ -15,7 +15,7 @@ import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-from . import __version__, cluster, identity as devid, isolation, repair, rescue
+from . import __version__, cluster, identity as devid, isolation, metrics, repair, rescue
 from .isolation import ScanCancelled
 from .assess import LAYER_NAMES, SYMPTOMS, Assessment, assess
 from .repair import ACTIONS, Context
@@ -1230,6 +1230,14 @@ class Handler(BaseHTTPRequestHandler):
         if u.path == "/api/status":
             return self.send_json({"version": __version__, "root": os.geteuid() == 0,
                                    "time": datetime.datetime.now().isoformat(timespec="seconds")})
+        if u.path == "/api/metrics":
+            # 概览页轮询：CPU 使用率/温度 + 每块盘的空间/温度。全程只读，
+            # 磁盘温度带 30 秒缓存，轮询不会反复唤醒休眠盘。
+            dev = q.get("dev", [""])[0] or None
+            try:
+                return self.send_json(metrics.snapshot(dev))
+            except Exception as e:
+                return self.send_json({"error": f"指标采集失败: {e}"}, 500)
         if u.path == "/api/devices":
             return self.send_json({"devices": list_devices()})
         if u.path == "/api/device/state":

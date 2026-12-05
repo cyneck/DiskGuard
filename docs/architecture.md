@@ -18,6 +18,7 @@
 | 领域 | `report.py` | 文本报告渲染 |
 | 基础 | `identity.py` | 稳定设备标识：uuid 生成/别名/解析/旧记录匹配与迁移 |
 | 采集 | `smart.py` | `smartctl` 调用与属性解析 |
+| 采集 | `metrics.py` | 概览实时指标：CPU 使用率/温度（`/proc/stat` + hwmon）、磁盘空间（statvfs）与温度（sysfs → SMART 兜底） |
 | 安全 | `safety.py` | DRY-RUN、门禁、红线正则、审计、Executor |
 
 **关键约束：安全层不旁路。** 所有写盘命令都必须经过 `safety.Executor`，由它决定「打印还是执行」、检查红线正则、写审计、以及在 Web UI 中止时优先发 SIGINT（ddrescue 只有收到 SIGINT 才会把进度写进 map，SIGKILL 会丢）。
@@ -102,6 +103,7 @@ diskguard/
 ├── assess.py           SMART 快照 → 五层证据 → 处置定级
 ├── identity.py         稳定标识：uuid 生成 / 别名解析 / 旧记录匹配与迁移
 ├── smart.py            smartctl 采集与属性解析
+├── metrics.py          概览实时指标：CPU 使用率/温度、磁盘空间与温度（带缓存）
 ├── cluster.py          坏块聚类、密度分箱、边界计算
 ├── isolation.py        分段扫描、检查点、隔离区与覆盖校验
 ├── repair.py           修复动作注册表（12 个动作）与执行
@@ -110,6 +112,7 @@ diskguard/
 └── report.py           文本报告渲染
 tests/test_rescue.py    抢救判定的回归测试（无依赖、不需要 root）
 tests/test_identity.py  标识优先级 / 别名解析 / 跨盘拒绝的回归测试
+tests/test_metrics.py   指标采集的回归测试（伪造 /sys 与 /proc/stat，不需要 root）
 tools/kill_pid.py       终止残留子进程的小工具
 docs/                   产品设计与使用文档
 ```

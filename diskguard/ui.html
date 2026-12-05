@@ -29,6 +29,17 @@ button,input,select{font:inherit}
 .badge{font-size:11px;border:1px solid var(--line);border-radius:999px;padding:2px 8px;color:var(--muted)}
 .badge.root{border-color:var(--ok);color:var(--ok)}
 .badge.ready{border-color:var(--ok);color:var(--ok)}
+/* 概览页 KPI：1px 描边卡片，8px 栅格，不加阴影；数值等宽数字避免跳动 */
+.kpis{display:grid;grid-template-columns:repeat(4,1fr);gap:8px}
+.kpi{border:1px solid var(--line);border-radius:8px;background:var(--panel2);padding:8px 10px;min-width:0}
+.kpi span{display:block;font-size:11px;color:var(--muted)}
+.kpi b{display:block;font-size:18px;font-weight:500;line-height:1.4;font-variant-numeric:tabular-nums}
+.kpi b em{font-style:normal;font-size:11px;color:var(--muted);margin-left:2px}
+.kpi u{display:block;text-decoration:none;font-size:10px;color:var(--muted);margin-top:2px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.kpi .meter{height:4px;background:#0B100F;border:1px solid var(--line);border-radius:999px;overflow:hidden;margin-top:8px}
+.kpi .meter i{display:block;height:100%;width:0;background:var(--accent);transition:width .3s}
+.kpi.warn b{color:#E3C58A}.kpi.bad b{color:#E39A9A}
+@media(max-width:860px){.kpis{grid-template-columns:repeat(2,1fr)}}
 .content{overflow:auto;padding:24px}
 .panel{display:none;max-width:1080px}
 .panel.on{display:block}
@@ -206,8 +217,31 @@ details.card summary em{font-style:normal;color:var(--muted);font-size:11px;font
         <div class="hint" style="color:#E39A9A">写盘操作只在「修复动作」里发生：先预览，门禁全绿、勾选已备份、手输设备名后才解锁。执行会重建 GPT，不可撤销。</div>
       </div>
       <div class="card">
+        <div class="vizhead">
+          <h3>本机状态</h3>
+          <span class="legend" id="m-stamp" data-tip="每 3 秒刷新一次；CPU 使用率取 /proc/stat 差值，磁盘温度优先 sysfs，SATA 盘走 SMART（需 root，30 秒缓存）">采样中</span>
+        </div>
+        <div class="kpis">
+          <div class="kpi" id="k-cpu" title="取自 /proc/stat 两次采样的差值，含 iowait">
+            <span>CPU 使用率</span><b>–<em>%</em></b><u id="m-cpu-note">采样中</u>
+            <div class="meter"><i id="m-cpu-bar"></i></div>
+          </div>
+          <div class="kpi" id="k-cput">
+            <span>CPU 温度</span><b>–<em>°C</em></b><u id="m-cput-note">采样中</u>
+          </div>
+          <div class="kpi" id="k-use" title="跟随顶栏当前磁盘；按该盘已挂载分区的 statvfs 汇总，未挂载的分区不计入">
+            <span>磁盘使用率</span><b>–<em>%</em></b><u id="m-use-note">采样中</u>
+            <div class="meter"><i id="m-use-bar"></i></div>
+          </div>
+          <div class="kpi" id="k-temp" title="NVMe 读 sysfs Composite；SATA 需 smartctl（root），30 秒缓存避免唤醒休眠盘">
+            <span>磁盘温度</span><b>–<em>°C</em></b><u id="m-temp-note">采样中</u>
+          </div>
+        </div>
+        <div class="hint">磁盘使用率与温度跟随顶栏选中的磁盘；「本机磁盘」表里各盘都会列出。CPU 温度 ≥80℃ 标黄、≥90℃ 标红；磁盘温度 ≥50℃ 标黄、≥60℃ 标红。</div>
+      </div>
+      <div class="card">
         <h3>本机磁盘</h3>
-        <table><thead><tr><th>设备</th><th>稳定标识</th><th>型号</th><th>容量</th><th>挂载</th><th>节点</th></tr></thead><tbody id="devtbody"></tbody></table>
+        <table><thead><tr><th>设备</th><th>稳定标识</th><th>型号</th><th>容量</th><th>使用率</th><th>温度</th><th>挂载</th><th>节点</th></tr></thead><tbody id="devtbody"></tbody></table>
         <div class="hint">节点为“否”表示该环境无法访问 /dev 设备，需要在宿主机真实终端运行。</div>
       </div>
     </section>
@@ -472,6 +506,7 @@ function nav(name){
   if(name==='audit'){loadAudit();loadJobs();}
   if(name==='scan')loadScanStatus();
   if(name==='rescue')loadRescue();
+  if(name==='overview')loadMetrics();
   if(name==='repair'){loadDeviceState(); if(!LAY)loadLayout();}
 }
 document.querySelectorAll('.nav button').forEach(b=>b.onclick=()=>nav(b.dataset.panel));
@@ -486,12 +521,13 @@ async function loadDevices(){
     : '<option value="">（未发现磁盘）</option>';
   $('g-dev').value=paths.includes(cur)?cur:(paths[0]||'');
   $('devtbody').innerHTML=d.devices.length
-    ? d.devices.map(x=>`<tr><td>${esc(x.path)}</td><td class="mono" title="${esc(x.by_id||x.uuid||'')}">${esc(stableShort(x.uuid))}${x.stable===false?' <span class="badge" style="padding:0 4px">仅插槽名</span>':''}</td><td>${esc(x.model)||'-'}</td><td>${esc(x.size)||'-'}</td><td>${esc(x.mountpoint)||'-'}</td><td>${x.node?'是':'否'}</td></tr>`).join('')
-    : '<tr><td colspan="6"><div class="empty">未发现可用磁盘：请确认宿主机已接盘，并以 sudo 启动。</div></td></tr>';
+    ? d.devices.map(x=>`<tr><td>${esc(x.path)}</td><td class="mono" title="${esc(x.by_id||x.uuid||'')}">${esc(stableShort(x.uuid))}${x.stable===false?' <span class="badge" style="padding:0 4px">仅插槽名</span>':''}</td><td>${esc(x.model)||'-'}</td><td>${esc(x.size)||'-'}</td><td class="mono" data-usage="${esc(x.name)}">–</td><td class="mono" data-temp="${esc(x.name)}">–</td><td data-mount="${esc(x.name)}">${esc(x.mountpoint)||'-'}</td><td>${x.node?'是':'否'}</td></tr>`).join('')
+    : '<tr><td colspan="8"><div class="empty">未发现可用磁盘：请确认宿主机已接盘，并以 sudo 启动。</div></td></tr>';
   syncDev();
   loadAssessments();
   loadScanStatus();
   loadRescue();
+  loadMetrics();
 }
 // 稳定标识：serial:/wwn:/by-id: 前缀对人没意义，显示时去掉
 function stableShort(u){
@@ -531,7 +567,7 @@ async function applyDevice(dev){
   $('f-msg').textContent=''; $('f-gatewhy').textContent='';
   syncDev();
   await loadAssessments();
-  loadScanStatus(); loadDeviceState(); loadLayout(); loadRescue();
+  loadScanStatus(); loadDeviceState(); loadLayout(); loadRescue(); loadMetrics();
 }
 $('g-dev').addEventListener('change',()=>applyDevice($('g-dev').value));
 async function loadStatus(){
@@ -539,6 +575,89 @@ async function loadStatus(){
   $('priv').textContent=s.root?'root 权限':'普通用户';
   $('priv').classList.toggle('root',s.root);
 }
+// ── 概览 KPI：CPU 使用率 / CPU 温度 / 当前磁盘使用率 / 当前磁盘温度 ──
+// 磁盘两项跟随顶栏选中盘；表格里的两列覆盖全部磁盘。数值都在服务端算好，
+// 这里只做显示，避免前端各自采样口径不一。
+let MET=null, MTIMER=null;
+function fmtGiB(b){
+  if(b==null) return '—';
+  const m=b/1024**2;
+  if(m<1024) return Math.round(m)+' MiB';   // EFI 这类小分区按 MiB 记，别显示成 0.0 GiB
+  const g=m/1024;
+  return (g>=100?g.toFixed(0):g.toFixed(1))+' GiB';
+}
+// 阈值分两类：CPU 封装温度 80/90 才算异常，磁盘 50/60（HDD 长期 >55 会加速老化）
+function tempLevel(c,warn=50,bad=60){return c==null?'':(c>=bad?'bad':c>=warn?'warn':'')}
+function setKpi(id,val,unit,note,fill,level){
+  const el=$(id); if(!el) return;
+  const na=(val==='—'||val==null);
+  el.querySelector('b').innerHTML=esc(na?'—':val)+(na?'':`<em>${esc(unit)}</em>`);
+  const u=el.querySelector('u');
+  u.textContent=note||''; u.title=note||'';
+  const i=el.querySelector('.meter i');
+  if(i&&fill!=null) i.style.width=Math.max(0,Math.min(100,Number(fill)))+'%';
+  el.classList.toggle('warn',level==='warn');
+  el.classList.toggle('bad',level==='bad');
+}
+function renderMetrics(d){
+  MET=d;
+  const c=d.cpu||{}, t=c.temp||{};
+  setKpi('k-cpu', c.usage==null?'—':Number(c.usage).toFixed(1), '%',
+    (c.cores?c.cores+' 核':'')+(c.load?' · 负载 '+c.load.map(x=>x.toFixed(2)).join(' / '):''),
+    c.usage, c.usage>=90?'bad':c.usage>=75?'warn':'');
+  setKpi('k-cput', t.c==null?'—':t.c, '°C',
+    t.c==null?(t.note||'无传感器'):(t.label||t.source||''), null, tempLevel(t.c,80,90));
+  const dev=$('g-dev').value||'';
+  const rec=dev?(d.disks||{})[dev]:null;
+  setKpi('k-use', rec&&rec.pct!=null?Number(rec.pct).toFixed(1):'—', '%',
+    !dev?'顶栏未选磁盘':(rec&&rec.pct!=null
+      ? (rec.mounts.length?rec.mounts.join(' '):'未挂载')+' · '+fmtGiB(rec.used)+' / '+fmtGiB(rec.total)
+      : '未挂载，无法统计'),
+    rec?rec.pct:null, rec&&rec.pct>=90?'warn':'');
+  setKpi('k-temp', rec&&rec.temp!=null?rec.temp:'—', '°C',
+    !dev?'顶栏未选磁盘':(rec&&rec.temp!=null
+      ? (rec.temp_source==='smart'?'SMART 读数':'sysfs 读数')+(rec.temp_source==='sysfs'&&rec.temp_note?' · '+rec.temp_note:'')
+      : (rec?rec.temp_note||'—':'—')),
+    null, rec?tempLevel(rec.temp):'');
+  document.querySelectorAll('[data-usage]').forEach(td=>{
+    const r=(d.disks||{})['/dev/'+td.dataset.usage];
+    td.textContent=(r&&r.pct!=null)?r.pct.toFixed(1)+'%':'—';
+    td.title=r&&r.pct!=null
+      ? fmtGiB(r.used)+' / '+fmtGiB(r.total)+(r.mounts.length?'（'+r.mounts.join(' ')+'）':'（未挂载）')
+      : '没有已挂载的分区，无法统计使用率';
+  });
+  document.querySelectorAll('[data-temp]').forEach(td=>{
+    const r=(d.disks||{})['/dev/'+td.dataset.temp];
+    const t2=r?r.temp:null, lv=tempLevel(t2);
+    td.textContent=t2!=null?t2+' °C':'—';
+    td.className='mono '+(lv==='bad'?'sev-critical':lv==='warn'?'sev-watch':'');
+    td.title=t2!=null
+      ? '来源 '+(r.temp_source==='smart'?'SMART':r.temp_source==='sysfs'?'sysfs'+(r.temp_note?'（'+r.temp_note+'）':''):'—')
+      : (r?r.temp_note||'—':'—');
+  });
+  // 整盘没有自己的挂载点，用分区挂载点汇总填上，和「使用率」列口径一致
+  document.querySelectorAll('[data-mount]').forEach(td=>{
+    const r=(d.disks||{})['/dev/'+td.dataset.mount];
+    if(!r||!r.mounts.length) return;
+    td.textContent=r.mounts.join(' ');
+    td.title='分区挂载点汇总：'+r.mounts.join(' ');
+  });
+  $('m-stamp').textContent='更新于 '+String(d.ts||'').slice(11);
+}
+async function loadMetrics(){
+  const dev=$('g-dev').value||'';
+  try{
+    renderMetrics(await api('/api/metrics'+(dev?'?dev='+encodeURIComponent(dev):'')));
+  }catch(e){
+    $('m-stamp').textContent='采集失败：'+e.message;
+  }
+}
+// 只在概览页可见时轮询：别的页面不需要，隐藏标签页也停掉
+MTIMER=setInterval(()=>{
+  if(document.hidden) return;
+  if(!$('panel-overview').classList.contains('on')) return;
+  loadMetrics();
+},3000);
 async function loadAudit(){
   const d=await api('/api/audit?n=80');
   $('u-log').textContent=d.lines.length?d.lines.join('\n'):'（暂无记录）';
