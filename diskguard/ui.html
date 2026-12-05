@@ -376,9 +376,19 @@ details.card summary em{font-style:normal;color:var(--muted);font-size:11px;font
         <div class="hint" style="color:#E3C58A">原盘只被顺序读一遍。挂载、遍历、提取全部在镜像副本上做——坏盘上直接只读挂载会反复读同一批坏区，加速坏区扩散。</div>
         <div class="devline" style="margin-top:12px">源盘：<b id="r-devline">顶栏未选择</b>　·　在顶栏切换</div>
         <div class="row">
-          <div class="col"><label>镜像保存到（需另一块盘）</label><input id="r-dir" placeholder="加载中"></div>
-          <div class="col" style="max-width:200px"><label>目标剩余空间</label><div id="r-free" class="badge" data-tip="镜像需要源盘容量 ×1.05">-</div></div>
+          <div class="col">
+            <label data-tip="只列本机的其它本地磁盘：源盘与系统盘不会出现，因为写上去会毁掉仅存的数据">镜像保存到（需另一块盘）</label>
+            <select id="r-dir"></select>
+            <input id="r-dir-manual" class="hidden" placeholder="/mnt/xxx/diskguard-rescue" style="margin-top:6px">
+            <div class="hint" id="r-dirpath" style="font-family:var(--mono);font-size:11px"></div>
+          </div>
+          <div class="col" style="max-width:240px">
+            <label>目标剩余空间</label>
+            <div id="r-free" class="badge" data-tip="镜像需要源盘容量 ×1.05；空间不足的落点在下拉里不可选">-</div>
+            <div class="hint" id="r-need"></div>
+          </div>
         </div>
+        <div class="hint" id="r-tip" style="margin-top:8px"></div>
         <div style="margin-top:12px">
           <button class="act primary" id="r-image">① 开始镜像</button>
           <button class="act" id="r-cancel" disabled data-tip="停止 ddrescue 并保留已读进度，下次继续">中止</button>
@@ -1414,6 +1424,9 @@ $('u-refresh').onclick=loadAudit;
 $('j-refresh').onclick=loadJobs;
 // ------------------------------------------------------------------ 数据抢救
 let RESCUE=null, RSTATE=null, RJID=null, RTIMER=null;
+// 「其他位置」是用户主动选的，还是没有可用盘时的自动兜底——两者在换盘时的
+// 处理相反：主动选的保留，自动兜底的要让位给新盘上真正可用的落点。
+let RMANUAL=false, RDEV=null;
 
 function rcPct(st){
   const c=st&&st.coverage&&st.coverage.coverage;
@@ -1423,13 +1436,97 @@ function rcState(s){
   return {new:'未开始',imaging:'写入中',complete:'已完成',interrupted:'已中止',
           unknown:'未知'}[s]||s;
 }
+function rescueDir(){
+  const sel=$('r-dir');
+  if(!sel)return '';
+  if(sel.value==='__manual')return ($('r-dir-manual').value||'').trim();
+  return sel.value||'';
+}
+function setFree(f){
+  const b=$('r-free'), h=$('r-need');
+  if(f&&f.error){b.textContent='读取失败';b.className='badge';h.textContent=f.error;h.style.color='#E39A9A';return}
+  if(!f||f.free_bytes==null){b.textContent='未选择';b.className='badge';h.textContent='';return}
+  const need=f.need_bytes||0;
+  b.textContent='可用 '+humanBytes(f.free_bytes);
+  if(need<=0){
+    // 镜像已写完：需求量归零，这里只剩「还剩多少地方」有意义。
+    b.className='badge ready';
+    h.textContent='镜像已完整'+(f.existing_bytes?'（'+humanBytes(f.existing_bytes)+'）':'');
+    h.style.color='var(--muted)';
+    return;
+  }
+  b.textContent+=' / 需 '+humanBytes(need);
+  const ok=f.free_bytes>=need;
+  b.className='badge'+(ok?' ready':'');
+  h.textContent=ok?'空间足够':'空间不足，需换一块更大的盘';
+  h.style.color=ok?'var(--muted)':'#E39A9A';
+}
+async function refreshFree(){
+  const dir=rescueDir();
+  $('r-dirpath').textContent=dir?('实际目录：'+dir):'';
+  if(!dir){setFree(null);return}
+  try{
+    setFree(await api('/api/rescue/free?dir='+encodeURIComponent(dir)
+      +'&dev='+encodeURIComponent($('g-dev').value||'')));
+  }catch(e){}
+}
+function dispMount(m){
+  // 桌面自动挂载点常是 UUID，整串塞进下拉会把可用空间挤没，折一下只留尾号。
+  const parts=(m||'').split('/').filter(Boolean);
+  const last=parts[parts.length-1]||'';
+  return last.length>20?('/'+parts.slice(0,-1).join('/')+'/…'+last.slice(-6)):m;
+}
+async function loadTargets(){
+  const dev=$('g-dev').value||'';
+  const d=await api('/api/rescue/targets?dev='+encodeURIComponent(dev));
+  const sel=$('r-dir');
+  const wasManual=sel.value==='__manual'&&RMANUAL, prev=sel.value;
+  sel.innerHTML=(d.targets||[]).map(t=>{
+    const note=t.resumable?' · 已有镜像':(t.ok?'':' · 空间不足');
+    return `<option value="${esc(t.dir)}"${t.ok?'':' disabled'}>${esc(dispMount(t.mount))} · ${esc(t.disk||t.source)} · 可用 ${humanBytes(t.free_bytes)}${note}</option>`;
+  }).join('')+'<option value="__manual">其他位置（手动填写）…</option>';
+  if(wasManual)sel.value='__manual';
+  else if(prev&&(d.targets||[]).some(t=>t.dir===prev))sel.value=prev;
+  else if(d.default)sel.value=d.default;
+  else{
+    sel.value='__manual';
+    RMANUAL=false;
+    $('r-dir-manual').value='';   // 自动兜底时不沿用上一次的路径，免得算错盘的空间
+  }
+  $('r-dir-manual').classList.toggle('hidden',sel.value!=='__manual');
+  const t=(d.targets||[]).find(x=>x.dir===sel.value);
+  setFree(t||null);   // 没选中落点时清空，别留着上一块盘的数字
+  const other=(d.targets||[]).find(x=>x.resumable&&x.dir!==sel.value);
+  if(!(d.targets||[]).length){
+    $('r-tip').textContent=(dev?'已排除源盘 '+dev+' 与系统盘：本机没有其它可写入的本地磁盘。':'尚未选择源盘。')
+      +'可点「其他位置」手填路径（例如已挂载的移动硬盘）。';
+  }else if(!d.default){
+    const best=(d.targets||[])[0];
+    $('r-tip').textContent='没有足够大的落点：'+(best.disk||best.mount)+' 可用 '+humanBytes(best.free_bytes)
+      +'，本次需要 '+humanBytes(best.need_bytes)+'。换一块更大的盘，或用「其他位置」指到别处。';
+  }else if(other){
+    $('r-tip').textContent='本盘镜像已存在于 '+other.mount+'，选它才是继续上次的进度。';
+  }else $('r-tip').textContent='';
+  $('r-dirpath').textContent=rescueDir()?('实际目录：'+rescueDir()):'';
+  return d;
+}
 async function loadRescue(){
   const dev=$('g-dev').value||'';
+  // 换盘意味着落点要重选：给上一块盘填的手动路径不能带到新盘上。
+  if(dev!==RDEV){RDEV=dev; RMANUAL=false;}
   $('r-devline').textContent=dev||'顶栏未选择';
   try{
-    const d=await api('/api/rescue/list');
-    if(!$('r-dir').value)$('r-dir').value=d.root;
-    $('r-free').textContent=humanBytes(d.free_bytes);
+    await loadTargets();
+    const dir=rescueDir();
+    if(!dir){
+      RESCUE=null; RSTATE=null;
+      $('r-card').style.display='none'; $('r-ops').style.display='none';
+      $('r-msg').textContent=dev?'请先选择镜像保存位置':'请先在顶栏选择磁盘';
+      $('r-bar').style.width='0%';
+      return;
+    }
+    if($('r-dir').value==='__manual')await refreshFree();
+    const d=await api('/api/rescue/list?dir='+encodeURIComponent(dir));
     const img=(d.images||[]).find(x=>(x.device||'').split('/').pop()===dev.split('/').pop());
     if(!img){
       RESCUE=null; RSTATE=null;
@@ -1486,7 +1583,7 @@ function renderRescue(st){
 }
 async function reloadCoverage(){
   try{
-    const d=await api('/api/rescue/list');
+    const d=await api('/api/rescue/list?dir='+encodeURIComponent(rescueDir()));
     const img=(d.images||[]).find(x=>(x.device||'').split('/').pop()===($('g-dev').value||'').split('/').pop());
     if(img&&img.coverage!=null){
       $('r-bar').style.width=(img.coverage*100)+'%';
@@ -1497,6 +1594,7 @@ async function reloadCoverage(){
 function pollRescue(jid){
   if(RTIMER)clearInterval(RTIMER);
   RJID=jid; $('r-cancel').disabled=false;
+  $('r-dir').disabled=true; $('r-dir-manual').disabled=true;  // 跑到一半换盘会让进度对不上
   $('r-log').classList.remove('hidden');
   RTIMER=setInterval(async()=>{
     try{
@@ -1505,9 +1603,11 @@ function pollRescue(jid){
       $('r-log').scrollTop=$('r-log').scrollHeight;
       $('r-msg').textContent='镜像中 · '+d.state+' · 输出 '+(d.log||[]).length+' 行（进度取自 map）';
       reloadCoverage();
+      refreshFree();   // 边写边掉空间，剩余量要跟着动
       if(d.state!=='running'){
         clearInterval(RTIMER);RTIMER=null;RJID=null;
         $('r-cancel').disabled=true;$('r-image').disabled=false;
+        $('r-dir').disabled=false; $('r-dir-manual').disabled=false;
         if(d.error)$('r-msg').textContent='错误: '+d.error;
         else $('r-msg').textContent=d.state==='cancelled'
           ? '镜像已中止，进度已保存，再次点击会续传'
@@ -1516,19 +1616,22 @@ function pollRescue(jid){
       }
     }catch(e){
       clearInterval(RTIMER);RTIMER=null;RJID=null;$('r-cancel').disabled=true;
+      $('r-dir').disabled=false; $('r-dir-manual').disabled=false;
       $('r-msg').textContent='错误: '+e.message;
     }
   },2000);
 }
 $('r-image').onclick=async()=>{
   if(!$('g-dev').value){$('r-msg').textContent='请先在顶栏选择磁盘';return}
+  const to=rescueDir();
+  if(!to||to==='__manual'){$('r-msg').textContent='请先选择镜像保存位置';return}
   // 先跑一次 DRY-RUN：目标写回源盘 / 系统盘 / 空间不足这些问题在这里就拦下，
   // 不要让用户等到任务失败才发现。通过后不再让用户点第二次。
   $('r-image').disabled=true;
   $('r-msg').textContent='预检中 ...';
   try{
     const pre=await api('/api/rescue/preview',{method:'POST',body:JSON.stringify({
-      device:$('g-dev').value, to:$('r-dir').value})});
+      device:$('g-dev').value, to:to})});
     $('r-log').classList.remove('hidden');
     $('r-log').textContent=pre.text||'';
     $('r-msg').textContent='预检通过，开始镜像 ...';
@@ -1541,7 +1644,7 @@ $('r-image').onclick=async()=>{
   }
   try{
     const d=await api('/api/job/rescue-image',{method:'POST',body:JSON.stringify({
-      device:$('g-dev').value, to:$('r-dir').value})});
+      device:$('g-dev').value, to:to})});
     pollRescue(d.job);
     $('r-msg').textContent='镜像任务已提交';
   }catch(e){
@@ -1556,6 +1659,15 @@ $('r-cancel').onclick=async()=>{
   }catch(e){$('r-msg').textContent='取消失败: '+e.message}
 };
 $('r-refresh').onclick=loadRescue;
+$('r-dir').onchange=()=>{
+  const manual=$('r-dir').value==='__manual';
+  RMANUAL=manual;
+  $('r-dir-manual').classList.toggle('hidden',!manual);
+  if(manual){$('r-dir-manual').focus();refreshFree();}
+  else loadRescue();   // 换盘后：剩余空间、该盘上已有的镜像都跟着换
+};
+$('r-dir-manual').oninput=()=>{RMANUAL=!!$('r-dir-manual').value.trim()};
+$('r-dir-manual').onchange=loadRescue;
 $('r-mount').onclick=async()=>{
   if(!RESCUE)return;
   $('r-msg').textContent='挂载中 ...';

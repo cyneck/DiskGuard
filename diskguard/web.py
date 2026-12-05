@@ -30,9 +30,20 @@ ASSESS_DIR = os.path.join(ROOT, "assessments")
 PLAN_DIR = os.path.join(ROOT, "plans")
 UI_FILE = os.path.join(HERE, "ui.html")
 # 镜像默认落在用户主目录，不放进仓库：一张 1TB 盘的镜像会直接撑爆工作区。
-# 需要放到大盘上时用 DISKGUARD_RESCUE_DIR 或界面里的输入框指定。
+# 界面以 sudo 运行，~ 会展开成 /root；改用启动它的那个用户的主目录，
+# 否则默认落点会静默跑到系统盘上。需要指定大盘时用界面里的下拉或
+# DISKGUARD_RESCUE_DIR 环境变量。
+def _user_home():
+    who = os.environ.get("SUDO_USER") or os.environ.get("USER") or ""
+    try:
+        import pwd
+        return pwd.getpwnam(who).pw_dir if who else os.path.expanduser("~")
+    except KeyError:
+        return os.path.expanduser("~")
+
+
 RESCUE_DIR = os.path.abspath(os.environ.get("DISKGUARD_RESCUE_DIR")
-                             or os.path.expanduser("~/diskguard-rescue"))
+                             or os.path.join(_user_home(), "diskguard-rescue"))
 
 for d in (ASSESS_DIR, PLAN_DIR):
     os.makedirs(d, exist_ok=True)
@@ -641,6 +652,137 @@ def rescue_image_ok(path):
             and os.path.exists(real))
 
 
+# 镜像落点候选。目录固定为 `<挂载点>/diskguard-rescue`：与 CLI 默认的
+# ~/diskguard-rescue 同一层结构，用户只需选盘、不用记路径。
+TARGET_SUBDIR = "diskguard-rescue"
+
+PSEUDO_FS = {
+    "proc", "sysfs", "devtmpfs", "devpts", "tmpfs", "ramfs", "cgroup", "cgroup2",
+    "securityfs", "pstore", "bpf", "debugfs", "tracefs", "configfs", "fusectl",
+    "mqueue", "hugetlbfs", "autofs", "binfmt_misc", "efivarfs", "overlay",
+    "squashfs", "iso9660", "udf", "nsfs", "rpc_pipefs", "selinuxfs", "devfs",
+}
+NET_FS = {"nfs", "nfs4", "cifs", "smb3", "smbfs", "fuse", "9p", "ceph", "glusterfs"}
+
+
+def _mounts():
+    """本机本地块设备的挂载点，按源设备去重（btrfs 子卷会重复出现同一源）。"""
+    out, seen = [], set()
+    try:
+        with open("/proc/mounts") as f:
+            lines = f.read().splitlines()
+    except OSError:
+        return out
+    for line in lines:
+        parts = line.split()
+        if len(parts) < 4:
+            continue
+        src, mp, fs, opts = (parts[0], parts[1].replace("\\040", " "),
+                             parts[2], parts[3])
+        if not src.startswith("/dev/") or os.path.basename(src).startswith("loop"):
+            continue
+        if fs in PSEUDO_FS or fs in NET_FS or fs.startswith("fuse."):
+            continue
+        real = os.path.realpath(src)
+        if real in seen:
+            continue
+        seen.add(real)
+        out.append({"source": real, "mount": mp, "fs": fs,
+                    "rw": "ro" not in opts.split(",")})
+    return out
+
+
+def rescue_capacity(dev):
+    """源盘容量与镜像目录名（tag）。拿不到就返回 0：界面照样能选盘。"""
+    try:
+        ident = rescue.device_identity(dev)
+        return ident["capacity_bytes"], ident["tag"]
+    except (SystemExit, OSError):
+        try:
+            return os.path.getsize(dev), None
+        except OSError:
+            return 0, None
+
+
+def rescue_targets(dev):
+    """镜像落点的候选清单。
+
+    只列「另一块本地盘」上的挂载点——源盘和系统盘上的目录直接不出现，
+    与 check_target 的 E-RS-002/003 是同一条规则，避免界面选得到、后面却被拒。
+    空间够不够由服务端算，界面只显示，不参与判断。
+    """
+    cap, tag = rescue_capacity(dev) if dev else (0, None)
+    need_total = int(cap * rescue.SPACE_FACTOR_IMAGE)
+    root_src = rescue.mount_source_for("/")
+    targets, existing = [], None
+    for m in _mounts():
+        mp, src = m["mount"], m["source"]
+        if not os.path.isdir(mp):
+            continue
+        # 系统分区与 FAT 系不列：/boot 上放不下一份镜像，vfat 单文件还有 4 GiB 上限。
+        if mp.rstrip("/") == "/boot" or mp.startswith("/boot/"):
+            continue
+        if m["fs"] in ("vfat", "msdos", "fat"):
+            continue
+        if dev and rescue.same_disk(src, dev):
+            continue
+        if root_src and rescue.same_disk(src, root_src):
+            continue
+        try:
+            free = rescue.free_bytes(mp)
+        except OSError:
+            continue
+        if free < 1024 ** 3:    # 不足 1 GiB 的落点写不下一份镜像，列出来只是噪音
+            continue
+        target = os.path.join(mp, TARGET_SUBDIR)
+        have = 0
+        if tag:
+            img = os.path.join(target, tag, "image.img")
+            if os.path.exists(img):
+                have = os.path.getsize(img)
+                existing = target
+        need = max(0, need_total - have)
+        targets.append({
+            "dir": target, "mount": mp, "source": src, "fs": m["fs"],
+            "disk": "/dev/" + rescue.parent_disk(src),
+            "free_bytes": free, "need_bytes": need, "existing_bytes": have,
+            "resumable": have > 0, "ok": m["rw"] and free >= need,
+        })
+    targets.sort(key=lambda t: (0 if t["ok"] else 1, -t["free_bytes"]))
+    return {"device": dev, "capacity_bytes": cap, "need_bytes": need_total,
+            "tag": tag, "targets": targets,
+            "default": existing or next((t["dir"] for t in targets if t["ok"]), None),
+            "fallback": RESCUE_DIR}
+
+
+def _nearest_dir(path):
+    """把待创建的目录回溯到最近的已存在祖先，用它算剩余空间。"""
+    p = os.path.abspath(path)
+    while p != "/" and not os.path.isdir(p):
+        p = os.path.dirname(p)
+    return p
+
+
+def rescue_free(dirpath, dev=None):
+    """某个落点当前的可用空间与还差多少，用于界面上的动态联动。"""
+    probe = _nearest_dir(dirpath)
+    try:
+        free = rescue.free_bytes(probe)
+    except OSError as e:
+        return {"error": f"读不到 {probe} 的可用空间: {e}"}
+    cap, tag = rescue_capacity(dev) if dev else (0, None)
+    need_total = int(cap * rescue.SPACE_FACTOR_IMAGE)
+    have = 0
+    if tag:
+        img = os.path.join(os.path.abspath(dirpath), tag, "image.img")
+        if os.path.exists(img):
+            have = os.path.getsize(img)
+    need = max(0, need_total - have)
+    return {"dir": os.path.abspath(dirpath), "probe": probe,
+            "free_bytes": free, "need_bytes": need, "existing_bytes": have,
+            "ok": free >= need}
+
+
 def rescue_text(fn, ns):
     """调用 CLI 实现并收回它的 stdout，用作界面上的日志正文。"""
     buf = io.StringIO()
@@ -1050,13 +1192,30 @@ class Handler(BaseHTTPRequestHandler):
                 images = rescue.list_images(base)
             except Exception as e:
                 return self.send_json({"error": f"读取镜像目录失败: {e}"}, 400)
-            probe = RESCUE_DIR if os.path.isdir(RESCUE_DIR) else os.path.expanduser("~")
+            # 剩余空间按「用户选中的那个落点」算，不是全局默认目录。
             try:
-                free = rescue.free_bytes(probe)
+                free = rescue.free_bytes(_nearest_dir(base))
             except Exception:
                 free = 0
             return self.send_json({"root": RESCUE_DIR, "dir": base,
+                                   "exists": os.path.isdir(base),
                                    "free_bytes": free, "images": images})
+        if u.path == "/api/rescue/targets":
+            dev = (q.get("dev", [""])[0] or "").strip()
+            real, _allow = _rescue_source({"device": dev}) if dev else (None, False)
+            if dev and real is None:
+                return self.send_json({"error": "设备不合法"}, 400)
+            try:
+                return self.send_json(rescue_targets(real or ""))
+            except Exception as e:
+                return self.send_json({"error": f"枚举落点失败: {e}"}, 400)
+        if u.path == "/api/rescue/free":
+            dirp = (q.get("dir", [""])[0] or "").strip()
+            if not dirp or not os.path.isabs(dirp):
+                return self.send_json({"error": "目录不合法"}, 400)
+            dev = (q.get("dev", [""])[0] or "").strip()
+            real, _allow = _rescue_source({"device": dev}) if dev else (None, False)
+            return self.send_json(rescue_free(dirp, real or None))
         if u.path == "/api/rescue/state":
             image = (q.get("image", [""])[0] or "").strip()
             if not image:
