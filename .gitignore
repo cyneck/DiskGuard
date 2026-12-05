@@ -1,0 +1,28 @@
+# 运行产物：只读扫描的分段文件 / 断点 / 进度
+badblocks*.txt
+badblocks*.txt.*
+*.progress
+*.checkpoint.json
+quick_plan_*.json
+plan_*.json
+plan_fix_*.json
+
+# 运行态数据目录（体检记录 / 修复计划 / 巡检输出）
+assessments/
+plans/
+inspections/
+*.log
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# 工具与本地环境
+.workbuddy/
+.vscode/
+.idea/
+.DS_Store
+.env
+*.local
