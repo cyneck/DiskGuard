@@ -34,6 +34,7 @@
                                                   rescue（镜像→提取→报告）
 
   ────────── 以上每一步的读写都经 safety：门禁 / 红线 / 审计 / Executor ──────────
+  ────────── 所有持久记录按磁盘 UUID 归属，/dev/sdX 只是当前插槽名（identity）──────────
 ```
 
 四条设计原则：
@@ -41,7 +42,7 @@
 - **安全层不旁路**：所有写盘命令都必须过 `safety.Executor`，由它决定「打印还是执行」、检查红线、写审计。
 - **一条实现两套入口**：Web UI 只把 HTTP 请求拼成参数交给 CLI 同名函数，不重写业务逻辑。
 - **证据先于动作**：排障靠 SMART 五层证据定级，不是靠猜；写盘前要求已有体检记录与扫描结果。
-- **产物可复算**：坏块表、方案 JSON、ddrescue map、SHA-256 清单全部落盘，结论随时能重算。
+- **盘认 UUID，不认 sdX**：体检、扫描检查点、坏块表、分区方案、镜像全部绑定序列号/WWN，换 SATA 口或 USB 口后旧数据仍然对得上；同名不同盘会被拒绝。
 
 模块划分、两条数据流与运行产物布局见 [docs/architecture.md](docs/architecture.md)。
 
@@ -50,6 +51,7 @@
 | 子命令 | 作用 | 读写 |
 |---|---|---|
 | `doctor` | 新环境自检：依赖工具、权限、逻辑扇区大小、设备稳定标识 | 读 |
+| `identity` | 查看每块盘的稳定标识（序列号/WWN/by-id）；`--migrate` 给旧记录补 UUID | 读 |
 | `assess` | SMART 取证 → 五层证据 → 处置定级，输出评估 JSON + 文本报告 | 读 |
 | `selftest` | 盘内 SMART 自检（short/long），不逐块读，最快定位 | 读 |
 | `scan` | `badblocks -sv` 只读全盘分段扫描，8 GiB/段，支持断点续扫 | 读 |
@@ -63,7 +65,7 @@
 | `rescue` | 数据抢救链路：位镜像 → 镜像内只读挂载 → 清单 → 提取 → 报告 | 读原盘 / **写**目标盘 |
 | `audit` | 查看操作审计日志 | 读 |
 
-另有 `plan`、`report`、`repair`、`apply-plan`、`reread`、`unmount`、`scan-status`、`scan-reset`、`checksum`、`actions` 等辅助子命令，共 23 个主命令；`rescue` 下另有 `image`/`mount`/`umount`/`list`/`inspect`/`extract`/`report` 7 个动作。`python3 diskguard.py --help` 查看全量。
+另有 `plan`、`report`、`repair`、`apply-plan`、`reread`、`unmount`、`scan-status`、`scan-reset`、`checksum`、`actions` 等辅助子命令，共 24 个主命令；`rescue` 下另有 `image`/`mount`/`umount`/`list`/`inspect`/`extract`/`report` 7 个动作。`python3 diskguard.py --help` 查看全量。
 
 **处置策略**（`fix --strategy`）：
 
@@ -107,7 +109,12 @@ cd DiskGuard
 sudo python3 diskguard.py doctor        # 检查工具/权限/扇区/设备标识，全部 OK 再往下
 ```
 
-`doctor` 会额外打印每块盘的 `tag`（序列号优先），扫描检查点与坏块文件都以它命名，换 USB 口续扫不会串盘。
+`doctor` 会额外打印每块盘的稳定标识（`serial:` / `wwn:` / `by-id:`），扫描检查点、坏块表、分区方案与镜像都以它归属——换 USB 口或 SATA 口导致的 `sdb → sdc` 不影响续扫，也不会把两块盘的数据串在一起。
+
+```bash
+sudo python3 diskguard.py identity            # 本机每块盘的稳定标识
+sudo python3 diskguard.py identity --migrate  # 给旧记录补 UUID（只在同一块盘可确认时写）
+```
 
 ## 五、使用
 

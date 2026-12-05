@@ -8,6 +8,7 @@ import subprocess
 from dataclasses import dataclass
 from typing import Callable, Dict, List, Optional
 
+from . import identity as devid
 from . import isolation
 from .assess import Assessment
 from .safety import Executor, audit, die, preflight, require_root
@@ -211,6 +212,8 @@ def build_fix_plan(dev, strategy, blocks, total, block_size=4096, label="cold",
         "schema": "diskguard/partition-plan/1",
         "created_at": datetime.datetime.now().isoformat(timespec="seconds"),
         "device": dev,
+        # 写盘前按 uuid 复核：方案生成后换过插槽，名字会变，盘可能也换了
+        "uuid": devid.identity(dev)["uuid"],
         "total_sectors": total,
         "bad_count": len(blocks),
         "isolated": [list(x) for x in isolated],
@@ -515,8 +518,29 @@ def plan_for(a: Assessment) -> List[str]:
     return PLAN_FOR.get(a.verdict, [])
 
 
-def run(a: Assessment, ex: Executor, ctx: Context, names: List[str]):
+def resolve_device(a: Assessment) -> str:
+    """把体检记录里的设备解析成当前真实节点，任何写盘动作都必须走这里。
+
+    记录存的是采集当时的 /dev/sdb。换过插槽后它可能变成 sdc，也可能此刻
+    被另一块盘占着 —— 直接拿旧路径执行，轻则找不到设备，重则写到别的盘上。
+    有 uuid 就按 uuid 找；没有 uuid 的旧记录只能退回原路径，并要求设备在位。
+    """
     dev = a.snapshot.device
+    uid = getattr(a.snapshot, "uuid", "") or ""
+    if uid:
+        now = devid.resolve(uid)
+        if not now:
+            die(f"这条体检记录属于 {uid}，该盘当前未接入。\n"
+                "  插上同一块盘再执行（换插槽不影响识别），不要用同名的其它盘顶替。")
+        return now
+    if not os.path.exists(dev):
+        die(f"{dev} 不存在。旧记录没有稳定标识，无法确认当前哪块盘是它；"
+            "请重新体检后再执行。")
+    return dev
+
+
+def run(a: Assessment, ex: Executor, ctx: Context, names: List[str]):
+    dev = resolve_device(a)
     for name in names:
         act = ACTIONS.get(name)
         if not act:

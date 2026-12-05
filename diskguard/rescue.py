@@ -22,6 +22,8 @@ import stat
 import subprocess
 from contextlib import contextmanager
 
+from . import identity as devid
+from .identity import parent_disk
 from .safety import Executor, JobCancelled, audit, die, preflight, require_root
 
 SCHEMA = "diskguard/rescue/1"
@@ -94,14 +96,6 @@ def fmt_bytes(n):
         n /= 1024
 
 
-def _read_text(path, default=""):
-    try:
-        with open(path) as f:
-            return f.read().strip()
-    except OSError:
-        return default
-
-
 def _run(cmd, check=False, code="E-RS-000"):
     p = subprocess.run(cmd, text=True, stdout=subprocess.PIPE,
                        stderr=subprocess.PIPE)
@@ -122,17 +116,6 @@ def _same_device(a, b):
 
 
 # --------------------------------------------------------------------------- 设备身份
-
-def parent_disk(path):
-    """把设备节点归到承载它的盘：/dev/sdb1 → sdb，/dev/nvme0n1p1 → nvme0n1。"""
-    base = os.path.basename(os.path.realpath(path))
-    for pat in (r"^(nvme\d+n\d+)p\d+$", r"^(mmcblk\d+)p\d+$",
-                r"^((?:sd|hd|vd|xvd)[a-z]+)\d+$", r"^((?:md|dm)-\d+)p\d+$"):
-        m = re.match(pat, base)
-        if m:
-            return m.group(1)
-    return base
-
 
 def physical_disks(disk, depth=0):
     """沿 sysfs slaves 递归找物理盘，处理 dm/md 上的文件系统。"""
@@ -173,23 +156,15 @@ def same_disk(a, b):
 
 
 def device_identity(dev):
-    """型号 + 序列号 + 容量。tag 沿用扫描检查点规则：序列号优先，非字母数字转 _。"""
-    name = os.path.basename(dev.rstrip("/"))
-    base = f"/sys/block/{name}"
-    model = _read_text(base + "/device/model") or _read_text(base + "/model") or "unknown"
-    serial = _read_text(base + "/device/serial") or _read_text(base + "/serial")
+    """委托 identity：返回 uuid / serial / model / capacity / tag。
 
-    sectors = _read_text(base + "/size")
-    capacity = int(sectors) * SECTOR if sectors.isdigit() else 0
-    if not capacity:
-        try:
-            capacity = os.path.getsize(dev)
-        except OSError:
-            fail("E-RS-002", f"读不到 {dev} 容量，确认设备存在且为块设备")
-    tag = re.sub(r"[^A-Za-z0-9]", "_", serial) if serial else re.sub(
-        r"[^A-Za-z0-9]", "_", name)
-    return {"device": dev, "model": model, "serial": serial,
-            "capacity_bytes": capacity, "tag": tag}
+    uuid 是镜像归属的唯一依据（换插槽后 sdX 会变，uuid 不变）；tag 只作目录名，
+    沿用历史规则（序列号优先），已有 rescues/<tag>/ 不会被改名。
+    """
+    ident = devid.identity(dev)
+    if not ident["capacity_bytes"]:
+        fail("E-RS-002", f"读不到 {dev} 容量，确认设备存在且为块设备")
+    return ident
 
 
 # --------------------------------------------------------------------------- 目标校验
@@ -442,12 +417,14 @@ def crosscheck_badblocks(coverage, capacity, bad_file):
 def auto_bad_file(dev, image):
     """优先用扫描结果做交叉校验；找不到就返回 None，不阻塞镜像。"""
     name = os.path.basename(dev)
-    tag = device_identity(dev)["tag"]
+    ident = device_identity(dev)
     candidates = [
         sidecar(image, "badblocks.txt"),
         os.path.join("plans", f"badblocks_{name}.txt"),
-        os.path.join("plans", f"badblocks_{tag}.txt"),
+        os.path.join("plans", f"badblocks_{ident['tag']}.txt"),
+        os.path.join("plans", f"badblocks_{devid.uuid_tag(ident['uuid'])}.txt"),
         f"badblocks_{name}.txt",
+        f"badblocks_{ident['tag']}.txt",
     ]
     for c in candidates:
         if os.path.exists(c) and os.path.getsize(c) > 0:
@@ -486,6 +463,10 @@ def cmd_image(args):
 
     resume = os.path.exists(mapf) and os.path.exists(image) and not args.restart
     print(f"源盘: {ident['device']}  {ident['model']}  序列 {ident['serial'] or '(无)'}")
+    if ident.get("file"):
+        print("标识: 普通文件源（演练 / 复算），镜像按文件路径归属")
+    else:
+        print(f"标识: {ident['uuid']}（换插槽后 sdX 会变，镜像按此标识归属）")
     print(f"容量: {fmt_bytes(cap)}　镜像目录: {rdir}")
     if existing:
         print(f"已有镜像: {fmt_bytes(existing)}（map {'存在' if os.path.exists(mapf) else '缺失'}）"
@@ -527,12 +508,25 @@ def cmd_image(args):
 
         meta = load_meta(image) or {
             "schema": SCHEMA, "device": dev, "tag": ident["tag"],
+            "uuid": ident["uuid"], "by_id": ident["by_id"], "wwn": ident["wwn"],
+            "aliases": ident["aliases"],
             "model": ident["model"], "serial": ident["serial"],
             "capacity_bytes": cap, "state": "new",
             "started": now(), "stages": [], "coverage": None,
             "unrescued": [], "map_matches_badblocks": None,
         }
         meta.update({"device": dev, "capacity_bytes": cap, "state": "imaging"})
+        # 换过插槽再续传时 uuid 不变；不一致说明这个目录里的镜像是另一块盘的，
+        # 续传会把两块盘的数据混进同一个 image.img。
+        old_uuid = meta.get("uuid")
+        if old_uuid:
+            level, _note = devid.match({"uuid": old_uuid, "serial": meta.get("serial"),
+                                        "wwn": meta.get("wwn")}, ident)
+            if level is None:
+                fail("E-RS-014",
+                     f"{rdir} 里的镜像属于另一块盘（{old_uuid}），当前源盘是 {ident['uuid']}。\n"
+                     "  同一块盘换插槽不会改变标识；确认是否选错源盘，或换一个 --to 目录。")
+        devid.stamp(meta, ident)
         save_meta(image, meta)
 
         ex = Executor(apply=True, assume_yes=args.yes,
@@ -811,7 +805,11 @@ def list_images(base):
         out.append({
             "tag": name,
             "image": image,
+            "uuid": meta.get("uuid") or "",
+            "aliases": meta.get("aliases") or [],
+            "by_id": meta.get("by_id"),
             "device": meta.get("device"),
+            "device_now": devid.resolve(meta.get("uuid")) if meta.get("uuid") else "",
             "model": meta.get("model"),
             "serial": meta.get("serial"),
             "state": meta.get("state", "unknown"),
@@ -876,7 +874,11 @@ def image_state(image):
     return {
         "image": image, "tag": os.path.basename(os.path.dirname(image)),
         "state": meta.get("state", "unknown"),
-        "device": meta.get("device"), "model": meta.get("model"),
+        "uuid": meta.get("uuid") or "", "aliases": meta.get("aliases") or [],
+        "by_id": meta.get("by_id"),
+        "device": meta.get("device"),
+        "device_now": devid.resolve(meta.get("uuid")) if meta.get("uuid") else "",
+        "model": meta.get("model"),
         "serial": meta.get("serial"), "capacity_bytes": cap,
         "image_bytes": os.path.getsize(image),
         "started": meta.get("started"), "updated": meta.get("updated"),
@@ -901,12 +903,13 @@ def cmd_list(args):
     if not rows:
         print(f"{base} 下没有镜像")
         return
-    print(f"{'tag':32} {'状态':12} {'覆盖率':>8} {'镜像大小':>10}  更新时间")
+    print(f"{'tag':32} {'状态':10} {'覆盖率':>8} {'镜像大小':>10}  稳定标识 / 当前设备")
     for r in rows:
         cov = r["coverage"]
         pct = f"{cov*100:.1f}%" if cov is not None else "-"
-        print(f"{r['tag']:32} {r['state']:12} {pct:>8} "
-              f"{fmt_bytes(r['image_bytes']):>10}  {r['updated'] or '-'}")
+        where = r["device_now"] or "未接入"
+        print(f"{r['tag']:32} {r['state']:10} {pct:>8} "
+              f"{fmt_bytes(r['image_bytes']):>10}  {r['uuid'] or '(旧镜像)'} → {where}")
 
 
 # --------------------------------------------------------------------------- inspect
@@ -1208,11 +1211,12 @@ def render_report(image, meta, cov, parts, manifest, verify, cap, head, reasons)
     L.append("")
     L.append("| 项 | 值 |")
     L.append("|---|---|")
-    L.append(f"| 设备 | `{meta.get('device', '-')}` |")
+    L.append(f"| 设备（最后一次见到） | `{meta.get('device', '-')}` |")
     L.append(f"| 型号 | {meta.get('model', '-')} |")
     L.append(f"| 序列号 | {meta.get('serial') or '(无)'} |")
+    L.append(f"| 稳定标识 UUID | `{meta.get('uuid') or '(未记录，旧镜像)'}` |")
     L.append(f"| 容量 | {fmt_bytes(cap)} |")
-    L.append(f"| 稳定标识 tag | `{meta.get('tag', '-')}` |")
+    L.append(f"| 镜像目录 tag | `{meta.get('tag', '-')}` |")
     L.append("")
 
     L.append("## 二、镜像覆盖率")

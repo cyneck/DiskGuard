@@ -65,10 +65,12 @@ class Snapshot:
     attributes: Dict[int, Attribute] = field(default_factory=dict)
     errors: List[SmartError] = field(default_factory=list)
     error_lifetimes: Dict[int, int] = field(default_factory=dict)
+    uuid: str = ""          # 稳定标识：serial:/wwn:/by-id:/weak:，见 identity.py
 
     def to_dict(self):
         return {
             "device": self.device,
+            "uuid": self.uuid,
             "captured_at": self.captured_at,
             "model": self.model,
             "firmware": self.firmware,
@@ -96,6 +98,7 @@ class Snapshot:
                         for k, v in d.get("attributes", {}).items()}
         s.errors = [SmartError.from_dict(e) for e in d.get("errors", [])]
         s.error_lifetimes = {int(k): v for k, v in d.get("error_lifetimes", {}).items()}
+        s.uuid = d.get("uuid", "")
         return s
 
 
@@ -162,4 +165,15 @@ def parse(text, device, captured_at):
 
 
 def capture(device, captured_at, dev_type=None):
-    return parse(smartctl(device, "-a", dev_type), device, captured_at)
+    s = parse(smartctl(device, "-a", dev_type), device, captured_at)
+    # 序列号以 lsblk/sysfs 的稳定标识为准：SMART 里有少数桥接会返回空或
+    # 错误序列号，而记录归属完全依赖它。
+    try:
+        from . import identity as devid
+        ident = devid.identity(device)
+        s.uuid = ident["uuid"]
+        if ident["serial"] and (s.serial in ("", "unknown") or not s.serial):
+            s.serial = ident["serial"]
+    except Exception:
+        pass
+    return s

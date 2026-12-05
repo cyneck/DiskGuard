@@ -8,7 +8,7 @@
 | 层 | 组件 | 职责 |
 |---|---|---|
 | 入口 | `diskguard.py` / `diskguard_ui.py` | CLI 与 Web UI 启动器（`--port` / `--stop` / `--kill-pid`） |
-| 接口 | `cli.py` | 23 个主命令 + `rescue` 7 个动作的参数与流程 |
+| 接口 | `cli.py` | 24 个主命令 + `rescue` 7 个动作的参数与流程 |
 | 接口 | `web.py` / `ui.html` | 本地 HTTP 服务 + JSON API（只监听 127.0.0.1）/ 单文件前端（无构建、无 CDN） |
 | 领域 | `assess.py` | SMART 快照 → 五层证据 → 处置定级 |
 | 领域 | `cluster.py` | 坏块聚类、密度分箱、隔离边界计算 |
@@ -16,10 +16,13 @@
 | 领域 | `repair.py` | 修复动作注册表（12 个动作）与执行 |
 | 领域 | `rescue.py` | 位镜像、map 解析、只读挂载、提取、报告 |
 | 领域 | `report.py` | 文本报告渲染 |
+| 基础 | `identity.py` | 稳定设备标识：uuid 生成/别名/解析/旧记录匹配与迁移 |
 | 采集 | `smart.py` | `smartctl` 调用与属性解析 |
 | 安全 | `safety.py` | DRY-RUN、门禁、红线正则、审计、Executor |
 
 **关键约束：安全层不旁路。** 所有写盘命令都必须经过 `safety.Executor`，由它决定「打印还是执行」、检查红线正则、写审计、以及在 Web UI 中止时优先发 SIGINT（ddrescue 只有收到 SIGINT 才会把进度写进 map，SIGKILL 会丢）。
+
+**盘认 UUID，不认 `/dev/sdX`。** `identity.py` 是唯一的判定入口：`/dev/sdX` 只用于当次打开设备，任何落盘的记录都带 `uuid`（`serial:` / `wwn:` / `by-id:` / `weak:` 四种形态，见下节）。`repair.run` 在执行前会把记录里的 uuid 解析回当前节点，解析不到就拒绝执行——同名的另一块盘顶替上来时不会写错盘。
 
 **两条入口共用一套实现。** `web.py` 不重写业务逻辑，只把 HTTP 请求拼成 `argparse.Namespace` 交给 `cli`/`rescue` 里的同名函数。抢救链路全是「顺序读、遇坏跳过、只读挂载」这类硬约束，两套实现迟早走偏。
 
@@ -60,16 +63,44 @@
 
 两轮 ddrescue 的分工：第一轮 `-n` 快速跳过坏区抢能读的数据，第二轮 `-d -rN` 对坏区做有限次重试。覆盖率分母按整盘容量对齐，所以中断在 60% 时不会因为 map 只记了已尝试区间而虚报成 99%。
 
+## 2.3 标识流（所有持久记录的公共前提）
+
+```
+/dev/sdb ──identity.identity()──▶ { uuid: "serial:WD-AAA111", aliases: [serial:/wwn:/by-id:...] }
+   │                                     │
+   │                                     ├─ 写记录：assessments/*.json（snapshot.uuid）
+   │                                     │          plans/*.json（uuid）
+   │                                     │          *.checkpoint.json（uuid）
+   │                                     │          rescues/<tag>/meta.json（uuid）
+   │                                     │          plans/.fixed_<tag>.json（uuid）
+   │                                     │
+   └─ 换插槽 → /dev/sdc ──identity.match(record, ident)──▶ uuid / serial / wwn / name / None
+                                                              │
+                                                              ├─ 强匹配：照常续扫、续镜像、照常写盘
+                                                              ├─ name 弱匹配：放行但提示"仅同名，无法确认"
+                                                              └─ None：拒绝，避免把两块盘的数据混在一起
+```
+
+| 标识形态 | 来源 | 稳定性 | 说明 |
+|---|---|---|---|
+| `serial:<序列号>` | lsblk（udev 由 ATA IDENTIFY 取）→ sysfs 兜底 | 换口不变 | 首选；部分 NVMe/USB 桥接 sysfs 为空但 udev 有 |
+| `wwn:<WWN/EUI>` | lsblk `wwn` / sysfs `wwid` | 出厂即定 | 无序列号时的全球唯一名 |
+| `by-id:<udev 名>` | `/dev/disk/by-id/` | 换口不变 | 前两者都读不到时兜底，名里含 model |
+| `weak:<sdX>` | sysfs 节点名 | **不稳定** | 固件完全没有标识；`stable=False`，界面会标注 |
+
+`tag`（文件名后缀）仍按「序列号 → WWN → by-id → 名字」生成，所以历史 `badblocks_<tag>.txt`、`plans/plan_<tag>.json` 不会被改名。旧记录（没有 `uuid` 字段）通过 `diskguard identity --migrate` 补齐：只在该盘当前在位、且序列号能对上时才写，宁可跳过也不猜。
+
 ## 3. 目录结构
 
 ```
 diskguard.py            启动器：python3 diskguard.py <子命令>
 diskguard_ui.py         Web UI 启动器（--port / --stop / --kill-pid）
 diskguard/
-├── cli.py              23 个子命令的参数与流程
+├── cli.py              24 个子命令的参数与流程
 ├── web.py              本地 HTTP 服务 + JSON API
 ├── ui.html             单文件前端（无构建、无 CDN 依赖）
 ├── assess.py           SMART 快照 → 五层证据 → 处置定级
+├── identity.py         稳定标识：uuid 生成 / 别名解析 / 旧记录匹配与迁移
 ├── smart.py            smartctl 采集与属性解析
 ├── cluster.py          坏块聚类、密度分箱、边界计算
 ├── isolation.py        分段扫描、检查点、隔离区与覆盖校验
@@ -78,6 +109,7 @@ diskguard/
 ├── safety.py           DRY-RUN、门禁、红线、审计、Executor
 └── report.py           文本报告渲染
 tests/test_rescue.py    抢救判定的回归测试（无依赖、不需要 root）
+tests/test_identity.py  标识优先级 / 别名解析 / 跨盘拒绝的回归测试
 tools/kill_pid.py       终止残留子进程的小工具
 docs/                   产品设计与使用文档
 ```

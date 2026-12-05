@@ -10,6 +10,7 @@ import threading
 import time
 from typing import List, Tuple
 
+from . import identity as devid
 from .safety import Executor, die, logical_sector_size, preflight
 
 SECTOR = 512
@@ -88,16 +89,11 @@ def _iso_now():
 
 
 def device_tag(dev):
-    """稳定标识：序列号优先，插到另一个 USB 口改名后仍能找到检查点。"""
-    base = "/sys/block/" + os.path.basename(dev)
-    try:
-        with open(os.path.join(base, "device/serial")) as f:
-            serial = f.read().strip()
-        if serial:
-            return re.sub(r"[^A-Za-z0-9]", "_", serial)
-    except OSError:
-        pass
-    return re.sub(r"[^A-Za-z0-9]", "_", os.path.basename(dev))
+    """文件名用的稳定标识：序列号优先，换 USB 口改名后仍能找到检查点。
+
+    具体规则在 identity.tag 里；这里只保留一个入口，避免各处各写一遍正则。
+    """
+    return devid.identity(dev)["tag"]
 
 
 def scan_paths(bad_file):
@@ -106,17 +102,14 @@ def scan_paths(bad_file):
 
 
 def device_identity(dev):
-    """用型号 + 序列号 + 容量绑定检查点，防止换盘后续错。"""
-    base = "/sys/block/" + os.path.basename(dev)
-    parts = []
-    for key in ("device/model", "device/serial"):
-        try:
-            with open(os.path.join(base, key)) as f:
-                parts.append(f.read().strip())
-        except OSError:
-            pass
-    parts.append(str(total_sectors(dev)))
-    return "|".join(parts)
+    """用 UUID + 型号 + 序列号 + 容量绑定检查点，防止换盘后续错。
+
+    换插槽只会改 sdX，uuid 不变，因此检查点仍能续上；换成另一块盘时
+    uuid 与容量都会变，检查点会被判定为不属于当前设备并从头扫描。
+    """
+    ident = devid.identity(dev)
+    return "|".join([ident["uuid"], ident["model"], ident["serial"] or "-",
+                     str(total_sectors(dev))])
 
 
 def load_checkpoint(path):
@@ -180,6 +173,7 @@ def scan_resumable(dev, bad_file="badblocks-sdb.txt", extra_bad=None,
         cp = None
     if cp is None:
         cp = {"schema": "diskguard/scan-checkpoint/1", "device": dev,
+              "uuid": devid.identity(dev)["uuid"],
               "identity": ident, "total": total, "segment": segment,
               "block_size": block_size, "blocks_at_once": blocks_at_once,
               "done": [], "bad_files": {},
@@ -506,10 +500,12 @@ def show_plan(dev, total, bad_count, isolated, spans):
 def save_plan(dev, total, bad_count, isolated, spans, path=PLAN_FILE, extra=None):
     import datetime
     import json
+    ident = devid.identity(dev)
     data = {
         "schema": "diskguard/partition-plan/1",
         "created_at": datetime.datetime.now().isoformat(timespec="seconds"),
-        "device": dev, "total_sectors": total, "bad_count": bad_count,
+        "device": dev, "uuid": ident["uuid"], "serial": ident["serial"],
+        "total_sectors": total, "bad_count": bad_count,
         "isolated": isolated, "spans": spans,
     }
     if extra:
@@ -527,11 +523,31 @@ def load_plan(path=PLAN_FILE):
         return json.load(f)
 
 
+def plan_binds_to(plan, dev):
+    """方案是不是这块盘的。有 uuid 就按 uuid 判，旧方案退回「名字 + 容量」。
+
+    这是换插槽最容易踩的坑：方案按 /dev/sdb 生成，盘插到另一个口变成 sdc 后
+    名字对不上被拒；更糟的是另一块盘此时占了 sdb，名字对得上但盘已换。
+    """
+    ident = devid.identity(dev)
+    if plan.get("uuid"):
+        level, _note = devid.match({"uuid": plan["uuid"],
+                                    "serial": plan.get("serial"),
+                                    "device": plan.get("device")}, ident)
+        return level in ("uuid", "serial", "wwn")
+    return (plan.get("device") == dev
+            and int(plan.get("total_sectors") or 0) == total_sectors(dev))
+
+
 def apply(dev, plan, ex: Executor, note_format=False):
     if not shutil.which("sgdisk"):
         die("缺少 sgdisk（gdisk 包）")
-    if plan["device"] != dev:
-        die(f"方案设备 {plan['device']} 与 {dev} 不一致")
+    if not plan_binds_to(plan, dev):
+        if plan.get("uuid"):
+            die(f"方案属于另一块盘（{plan['uuid']}，当前 {dev} 是 "
+                f"{devid.identity(dev)['uuid']}），拒绝写盘；请重新扫描生成方案")
+        die(f"旧方案没有稳定标识，且 {plan.get('device')} 与 {dev} 对不上；"
+            "换过插槽的话请重新 scan 生成方案")
     total = total_sectors(dev)
     if total != plan["total_sectors"]:
         die("设备大小与方案不一致，请重新扫描")

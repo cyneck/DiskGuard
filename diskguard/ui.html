@@ -207,7 +207,7 @@ details.card summary em{font-style:normal;color:var(--muted);font-size:11px;font
       </div>
       <div class="card">
         <h3>本机磁盘</h3>
-        <table><thead><tr><th>设备</th><th>型号</th><th>容量</th><th>挂载</th><th>节点</th></tr></thead><tbody id="devtbody"></tbody></table>
+        <table><thead><tr><th>设备</th><th>稳定标识</th><th>型号</th><th>容量</th><th>挂载</th><th>节点</th></tr></thead><tbody id="devtbody"></tbody></table>
         <div class="hint">节点为“否”表示该环境无法访问 /dev 设备，需要在宿主机真实终端运行。</div>
       </div>
     </section>
@@ -374,7 +374,8 @@ details.card summary em{font-style:normal;color:var(--muted);font-size:11px;font
       <h2>数据抢救</h2>
       <div class="card">
         <div class="hint" style="color:#E3C58A">原盘只被顺序读一遍。挂载、遍历、提取全部在镜像副本上做——坏盘上直接只读挂载会反复读同一批坏区，加速坏区扩散。</div>
-        <div class="devline" style="margin-top:12px">源盘：<b id="r-devline">顶栏未选择</b>　·　在顶栏切换</div>
+        <div class="devline" style="margin-top:12px">源盘：<b id="r-devline">顶栏未选择</b></div>
+        <div class="devline" style="margin-top:4px">镜像归属：<b id="r-owner">-</b></div>
         <div class="row">
           <div class="col">
             <label data-tip="只列本机的其它本地磁盘：源盘与系统盘不会出现，因为写上去会毁掉仅存的数据">镜像保存到（需另一块盘）</label>
@@ -453,6 +454,7 @@ details.card summary em{font-style:normal;color:var(--muted);font-size:11px;font
 const $=id=>document.getElementById(id);
 let assessment=null, plan=null, aid=null, planFile=null, pollTimer=null, reportText='';
 let ASSESS=[];
+let DEVMAP={};   // /dev/sdX → {uuid, serial, model, stable}，归属判断只认 uuid
 
 async function api(path, opts={}){
   const r=await fetch(path, Object.assign({headers:{'Content-Type':'application/json'}},opts));
@@ -478,17 +480,37 @@ async function loadDevices(){
   const d=await api('/api/devices');
   const paths=d.devices.map(x=>x.path);
   const cur=$('g-dev').value||'';
+  DEVMAP={}; d.devices.forEach(x=>{DEVMAP[x.path]=x});
   $('g-dev').innerHTML=d.devices.length
-    ? d.devices.map(x=>`<option value="${esc(x.path)}">${esc(x.path.replace('/dev/',''))} · ${esc(x.size)}${x.model?' · '+esc(x.model):''}</option>`).join('')
+    ? d.devices.map(x=>`<option value="${esc(x.path)}" title="${esc(x.uuid||'')}">${esc(x.path.replace('/dev/',''))} · ${esc(x.size)}${x.model?' · '+esc(x.model):''}${x.serial?' · 序列 '+esc(x.serial):''}</option>`).join('')
     : '<option value="">（未发现磁盘）</option>';
   $('g-dev').value=paths.includes(cur)?cur:(paths[0]||'');
   $('devtbody').innerHTML=d.devices.length
-    ? d.devices.map(x=>`<tr><td>${esc(x.path)}</td><td>${esc(x.model)||'-'}</td><td>${esc(x.size)||'-'}</td><td>${esc(x.mountpoint)||'-'}</td><td>${x.node?'是':'否'}</td></tr>`).join('')
-    : '<tr><td colspan="5"><div class="empty">未发现可用磁盘：请确认宿主机已接盘，并以 sudo 启动。</div></td></tr>';
+    ? d.devices.map(x=>`<tr><td>${esc(x.path)}</td><td class="mono" title="${esc(x.by_id||x.uuid||'')}">${esc(stableShort(x.uuid))}${x.stable===false?' <span class="badge" style="padding:0 4px">仅插槽名</span>':''}</td><td>${esc(x.model)||'-'}</td><td>${esc(x.size)||'-'}</td><td>${esc(x.mountpoint)||'-'}</td><td>${x.node?'是':'否'}</td></tr>`).join('')
+    : '<tr><td colspan="6"><div class="empty">未发现可用磁盘：请确认宿主机已接盘，并以 sudo 启动。</div></td></tr>';
   syncDev();
   loadAssessments();
   loadScanStatus();
   loadRescue();
+}
+// 稳定标识：serial:/wwn:/by-id: 前缀对人没意义，显示时去掉
+function stableShort(u){
+  const s=String(u||'');
+  if(!s) return '-';
+  if(s.startsWith('weak:')) return s.slice(5)+'（无固件标识）';
+  return s.includes(':')?s.slice(s.indexOf(':')+1):s;
+}
+function curUuid(){const x=DEVMAP[$('g-dev').value||''];return x&&x.uuid?x.uuid:''}
+// 记录归属：优先比 uuid，旧记录没有 uuid 才退回 /dev 同名
+function isMineRec(x){
+  const u=curUuid();
+  if(u&&x.uuid) return x.uuid===u||(x.aliases||[]).includes(u);
+  return (x.device_short||x.device||'').split('/').pop()===devShort();
+}
+function devLabel(dev){
+  const x=DEVMAP[dev||''];
+  if(!x) return dev||'顶栏未选择';
+  return dev+' · '+stableShort(x.uuid);
 }
 // 顶栏是唯一的磁盘选择入口：三块面板共用同一个值，避免各页各选一遍选错盘。
 function syncDev(){
@@ -499,7 +521,7 @@ function syncDev(){
     el.value=dev;
   }
   for(const id of ['a-devline','s-devline','f-devline','r-devline']){
-    const el=$(id); if(el) el.textContent=dev||'顶栏未选择';
+    const el=$(id); if(el) el.textContent=devLabel(dev);
   }
 }
 async function applyDevice(dev){
@@ -527,7 +549,7 @@ async function loadAssessments(prefer){
     ASSESS=d.assessments;
     const el=$('f-aid'), old=prefer||aid||el.value;
     const short=($('g-dev').value||'').split('/').pop();
-    const mine=d.assessments.filter(x=>(x.device_short||'').split('/').pop()===short);
+    const mine=d.assessments.filter(isMineRec);
     el.innerHTML=d.assessments.length
       ? d.assessments.map(x=>`<option value="${esc(x.id)}">${esc(x.label||x.id)}</option>`).join('')
       : '<option value="">（暂无体检记录，请到「磁盘评估」生成一次）</option>';
@@ -540,22 +562,23 @@ async function loadAssessments(prefer){
     if(aid){
       const cur=d.assessments.find(x=>x.id===aid)||{};
       $('a-plan').disabled=false;
-      $('a-msg').textContent='已自动关联 '+ (cur.label||aid) +
-        (mine.length?'（当前磁盘最新体检）':'（该记录不属于当前磁盘，执行时会被拦截）');
+      $('a-msg').textContent = mine.length
+        ? '已自动关联 '+ (cur.label||aid) +'（当前磁盘最新体检）'
+        : '当前磁盘还没有体检记录；这里先显示最近的一条 '+ (cur.label||aid) +'，它不属于本盘，执行时会被拦截';
     }
     renderAidbox();
     loadDeviceState(); loadLayout();
   }catch(e){$('f-msg').textContent='体检记录读取失败: '+e.message}
 }
 function devShort(){return ($('g-dev').value||'').split('/').pop()}
-function mineAssess(){const s=devShort();return ASSESS.filter(x=>(x.device_short||'').split('/').pop()===s)}
+function mineAssess(){return ASSESS.filter(isMineRec)}
 function renderAidbox(){
   const mine=mineAssess();
   const totalKB=ASSESS.reduce((a,x)=>a+(x.bytes||0),0)/1024;
   $('aid-count').innerHTML=`共 <b>${ASSESS.length}</b> 条 · 本盘 <b>${mine.length}</b> 条 · 占用 <b>${totalKB.toFixed(0)} KB</b>`;
   $('aidlist').innerHTML=ASSESS.length
     ? ASSESS.map(x=>{
-        const isMine=(x.device_short||'').split('/').pop()===devShort();
+        const isMine=isMineRec(x);
         return `<div class="aidrow ${isMine?'mine':''}">
           <span class="nm">${esc(x.label||x.id)}</span>
           <span class="sz">${((x.bytes||0)/1024).toFixed(1)} KB</span>
@@ -1514,7 +1537,7 @@ async function loadRescue(){
   const dev=$('g-dev').value||'';
   // 换盘意味着落点要重选：给上一块盘填的手动路径不能带到新盘上。
   if(dev!==RDEV){RDEV=dev; RMANUAL=false;}
-  $('r-devline').textContent=dev||'顶栏未选择';
+  $('r-devline').textContent=devLabel(dev);
   try{
     await loadTargets();
     const dir=rescueDir();
@@ -1522,17 +1545,17 @@ async function loadRescue(){
       RESCUE=null; RSTATE=null;
       $('r-card').style.display='none'; $('r-ops').style.display='none';
       $('r-msg').textContent=dev?'请先选择镜像保存位置':'请先在顶栏选择磁盘';
-      $('r-bar').style.width='0%';
+      $('r-bar').style.width='0%'; $('r-owner').textContent='-';
       return;
     }
     if($('r-dir').value==='__manual')await refreshFree();
     const d=await api('/api/rescue/list?dir='+encodeURIComponent(dir));
-    const img=(d.images||[]).find(x=>(x.device||'').split('/').pop()===dev.split('/').pop());
+    const img=(d.images||[]).find(isMineRec);
     if(!img){
       RESCUE=null; RSTATE=null;
       $('r-card').style.display='none'; $('r-ops').style.display='none';
       $('r-msg').textContent=dev?'本盘还没有镜像：点「① 开始镜像」':'请先在顶栏选择磁盘';
-      $('r-bar').style.width='0%';
+      $('r-bar').style.width='0%'; $('r-owner').textContent='（本盘还没有镜像）';
       return;
     }
     RESCUE=img;
@@ -1542,12 +1565,20 @@ async function loadRescue(){
 function renderRescue(st){
   RSTATE=st;
   $('r-card').style.display='block';
+  $('r-msg').textContent='镜像 '+rcState(st.state);
   const r=rcPct(st);
   $('r-cov').textContent=r!=null?(r*100).toFixed(2)+'%':'-';
   $('r-covbar').style.width=(r!=null?r*100:0)+'%';
   $('r-bar').style.width=(r!=null?r*100:0)+'%';
   $('r-state').textContent=rcState(st.state);
   $('r-size').textContent=humanBytes(st.image_bytes);
+  // 镜像归属看 uuid：换过插槽的盘会以新 sdX 出现，但镜像仍属于它
+  const own=st.uuid?stableShort(st.uuid):'（旧镜像，无稳定标识）';
+  const nowDev=st.device_now||'';
+  const builtOn=st.device||'';
+  $('r-owner').textContent=nowDev
+    ? `${own} · 当前 ${nowDev}${builtOn&&builtOn!==nowDev?'（建于 '+builtOn+'）':''}`
+    : `${own} · 该盘当前未接入`;
   const ur=(st.coverage&&st.coverage.unrescued)||[];
   const badPct=st.coverage&&st.coverage.coverage?st.coverage.coverage.bad+st.coverage.coverage.nontried:0;
   $('r-bad').textContent=ur.length?ur.length+' 段 · '+(badPct*100).toFixed(2)+'%':'无';
@@ -1584,7 +1615,7 @@ function renderRescue(st){
 async function reloadCoverage(){
   try{
     const d=await api('/api/rescue/list?dir='+encodeURIComponent(rescueDir()));
-    const img=(d.images||[]).find(x=>(x.device||'').split('/').pop()===($('g-dev').value||'').split('/').pop());
+    const img=(d.images||[]).find(isMineRec);
     if(img&&img.coverage!=null){
       $('r-bar').style.width=(img.coverage*100)+'%';
       $('r-cov').textContent=(img.coverage*100).toFixed(2)+'%';
@@ -1631,7 +1662,7 @@ $('r-image').onclick=async()=>{
   $('r-msg').textContent='预检中 ...';
   try{
     const pre=await api('/api/rescue/preview',{method:'POST',body:JSON.stringify({
-      device:$('g-dev').value, to:to})});
+      device:$('g-dev').value, uuid:curUuid(), to:to})});
     $('r-log').classList.remove('hidden');
     $('r-log').textContent=pre.text||'';
     $('r-msg').textContent='预检通过，开始镜像 ...';
@@ -1644,7 +1675,7 @@ $('r-image').onclick=async()=>{
   }
   try{
     const d=await api('/api/job/rescue-image',{method:'POST',body:JSON.stringify({
-      device:$('g-dev').value, to:to})});
+      device:$('g-dev').value, uuid:curUuid(), to:to})});
     pollRescue(d.job);
     $('r-msg').textContent='镜像任务已提交';
   }catch(e){

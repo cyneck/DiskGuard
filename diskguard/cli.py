@@ -8,7 +8,7 @@ import re
 import shutil
 import subprocess
 
-from . import __version__, cluster, isolation, repair, report, rescue, smart
+from . import __version__, cluster, identity as devid, isolation, repair, report, rescue, smart
 from .assess import SYMPTOMS, Assessment, assess
 from .repair import ACTIONS, Context
 from .safety import (AUDIT_LOG, Executor, audit, confirm, die, logical_sector_size,
@@ -19,10 +19,16 @@ NO_DIRECT_MOUNT = ("migrate", "stop_power")
 
 
 def find_verdict(dev):
-    """该盘最近一次评估的结论，返回 (verdict, 评估文件) 或 (None, None)。"""
+    """该盘最近一次评估的结论，返回 (verdict, 评估文件) 或 (None, None)。
+
+    按稳定标识匹配：uuid 优先，其次序列号；只有旧记录完全没有标识时才退回
+    /dev/sdX 同名。这样换过插槽的盘仍能关联到自己的历史体检。
+    """
     adir = os.path.abspath("assessments")
     if not os.path.isdir(adir):
         return None, None
+    ident = devid.identity(dev)
+    rank = {"uuid": 3, "serial": 2, "wwn": 2, "name": 1}
     best = None
     for name in sorted(os.listdir(adir)):
         if not name.endswith(".json"):
@@ -33,11 +39,15 @@ def find_verdict(dev):
                 data = json.load(f)
         except (OSError, ValueError):
             continue
-        if (data.get("snapshot") or {}).get("device") != dev:
+        snap = data.get("snapshot") or {}
+        level, _note = devid.match({"uuid": snap.get("uuid"),
+                                    "serial": snap.get("serial"),
+                                    "device": snap.get("device")}, ident)
+        if not level:
             continue
-        stamp = data.get("created_at") or ""
-        if best is None or stamp >= best[0]:
-            best = (stamp, data.get("verdict"), path)
+        key = (rank.get(level, 0), data.get("created_at") or "")
+        if best is None or key >= best[0]:
+            best = (key, data.get("verdict"), path)
     return (best[1], best[2]) if best else (None, None)
 
 
@@ -580,14 +590,151 @@ def cmd_doctor(args):
         print("\n可见磁盘:\n" + (p.stdout.rstrip() or "（无）"))
     except Exception as e:
         print("\n可见磁盘: 读取失败 " + str(e))
-    print("\n设备标识（序列号优先，换 USB 口仍可续扫）:")
-    for name in os.listdir("/sys/block"):
-        if name.startswith(("loop", "ram")):
+    print("\n设备标识（持久记录按 UUID 归属，/dev/sdX 只是当前插槽名）:")
+    for ident in devid.all_identities():
+        print(f"  {ident['device']:16} 逻辑扇区={logical_sector_size(ident['device'])}B "
+              f"uuid={ident['uuid']}"
+              + ("" if ident["stable"] else "  ← 无固件标识，换插槽将无法关联"))
+
+
+def _w(s):
+    """终端显示宽度：中日韩全角算 2 列。"""
+    import unicodedata
+    return sum(2 if unicodedata.east_asian_width(c) in "WF" else 1 for c in str(s))
+
+
+def _pad(s, width):
+    s = str(s)
+    return s + " " * max(0, width - _w(s))
+
+
+def _print_identity(ident):
+    print(f"  当前节点   {ident['device'] or '(不存在)'}")
+    print(f"  稳定标识   {ident['uuid']}")
+    print(f"  依据       {ident['kind']}"
+          + ("（固件无标识，仅按插槽名兜底）" if not ident["stable"] else ""))
+    print(f"  型号       {ident['model']}")
+    print(f"  序列号     {ident['serial'] or '(无)'}")
+    print(f"  WWN        {ident['wwn'] or '(无)'}")
+    print(f"  by-id      {ident['by_id'] or '(无)'}")
+    print(f"  容量       {ident['capacity_bytes'] / 2**30:.1f} GiB")
+    print(f"  文件名 tag {ident['tag']}")
+    if len(ident["aliases"]) > 1:
+        print("  等价写法   " + ", ".join(ident["aliases"]))
+
+
+def _legacy_files(rescue_dirs):
+    """所有按旧格式落盘、需要补 uuid 的文件。"""
+    import glob
+    out, seen = [], set()
+
+    def add(paths, kind):
+        for p in paths:
+            ap = os.path.abspath(p)
+            if ap in seen or not os.path.isfile(ap):
+                continue
+            seen.add(ap)
+            out.append((ap, kind))
+
+    add(glob.glob(os.path.join("assessments", "*.json")), "assess")
+    add(glob.glob(os.path.join("plans", "*.json")), "plan")
+    add(glob.glob("*.checkpoint.json"), "checkpoint")
+    add(glob.glob("plan_*.json"), "plan")
+    for d in rescue_dirs:
+        if not os.path.isdir(d):
             continue
-        dev = "/dev/" + name
-        if os.path.exists(dev):
-            print(f"  {dev:18} 逻辑扇区={logical_sector_size(dev)}B "
-                  f"tag={isolation.device_tag(dev)}")
+        for name in sorted(os.listdir(d)):
+            add([os.path.join(d, name, "meta.json")], "meta")
+    return out
+
+
+def _stamp_file(path, kind, idents):
+    """给一个旧记录补 uuid。只在能确认是同一块盘时才写，宁缺勿错。"""
+    try:
+        with open(path) as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return "unreadable", ""
+    rec = data.get("snapshot") if kind == "assess" else data
+    if not isinstance(rec, dict):
+        return "unreadable", ""
+    if rec.get("uuid"):
+        return "done", rec["uuid"]
+    hits = {}
+    for ident in idents:
+        level, _note = devid.match({"uuid": rec.get("uuid"),
+                                    "serial": rec.get("serial"),
+                                    "device": rec.get("device")}, ident)
+        if level in ("uuid", "serial", "wwn"):
+            hits[ident["uuid"]] = ident
+    if not hits:
+        return "absent", ""
+    if len(hits) > 1:
+        return "ambiguous", ""
+    ident = list(hits.values())[0]
+    devid.stamp(rec, ident)
+    if kind == "assess":
+        data["snapshot"] = rec
+        payload = data
+    else:
+        payload = rec
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(payload, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, path)
+    return "stamped", ident["uuid"]
+
+
+def cmd_identity(args):
+    """查看/补齐稳定标识。写入由 identity 层统一生成，这里只做展示与迁移。"""
+    if args.dev:
+        ident = devid.identity(args.dev)
+        print(f"设备 {args.dev}")
+        _print_identity(ident)
+        return
+
+    idents = devid.all_identities()
+    if not idents:
+        print("（当前没有可见磁盘）")
+    else:
+        rows = [(i["device"], i["uuid"], i["model"],
+                 f"{i['capacity_bytes'] / 2**30:.0f} GiB") for i in idents]
+        widths = [max(_w(r[k]) for r in rows) for k in range(4)]
+        widths = [max(widths[0], _w("当前节点")), max(widths[1], _w("稳定标识")),
+                  max(widths[2], _w("型号")), max(widths[3], _w("容量"))]
+        for r in [("当前节点", "稳定标识", "型号", "容量")] + rows:
+            print("  ".join(_pad(r[k], widths[k]) for k in range(4)).rstrip())
+        for i in idents:
+            if not i["stable"]:
+                print(f"  {i['device']} 没有固件标识（序列号/WWN），换插槽后无法与旧记录关联")
+
+    if not args.migrate:
+        print("\n旧记录补齐标识：diskguard identity --migrate"
+              "（只给能确认是同一块盘的记录补 uuid）")
+        return
+
+    dirs = [os.path.expanduser("~/diskguard-rescue")]
+    if os.environ.get("DISKGUARD_RESCUE_DIR"):
+        dirs.append(os.environ["DISKGUARD_RESCUE_DIR"])
+    if args.rescue_dir:
+        dirs.append(args.rescue_dir)
+    files = _legacy_files(dirs)
+    if not files:
+        print("\n没有找到旧记录")
+        return
+    print("\n补齐旧记录（只在能确认同一块盘时写入）:")
+    tally = {"stamped": 0, "done": 0, "absent": 0, "ambiguous": 0, "unreadable": 0}
+    for path, kind in files:
+        status, uuid = _stamp_file(path, kind, idents)
+        tally[status] = tally.get(status, 0) + 1
+        label = {"stamped": "已补", "done": "已是新格式",
+                 "absent": "跳过：该盘未接入或无固件标识",
+                 "ambiguous": "跳过：多块盘都可能，需人工确认",
+                 "unreadable": "跳过：读不了"}[status]
+        print(f"  {label:26} {os.path.relpath(path)}"
+              + (f"  → {uuid}" if uuid else ""))
+    print(f"\n已补 {tally['stamped']} 个，原本就有 {tally['done']} 个，"
+          f"跳过 {tally['absent'] + tally['ambiguous'] + tally['unreadable']} 个")
 
 
 def cmd_actions(args):
@@ -796,6 +943,13 @@ def build_parser():
 
     p = sub.add_parser("doctor", help="新环境自检：工具/权限/扇区/设备标识")
     p.set_defaults(func=cmd_doctor)
+
+    p = sub.add_parser("identity", help="查看磁盘稳定标识；--migrate 给旧记录补 UUID")
+    p.add_argument("--dev", help="只看一块盘，如 /dev/sdb")
+    p.add_argument("--migrate", action="store_true",
+                   help="给体检/方案/检查点/镜像等旧记录补 uuid（只在同一块盘可确认时写）")
+    p.add_argument("--rescue-dir", help="额外的镜像目录，默认 ~/diskguard-rescue")
+    p.set_defaults(func=cmd_identity)
 
     p = sub.add_parser("actions", help="列出所有修复动作")
     p.set_defaults(func=cmd_actions)

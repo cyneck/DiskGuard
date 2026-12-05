@@ -108,7 +108,14 @@ class Assessment:
 
 
 def same_device(cur: Snapshot, baseline: Snapshot) -> bool:
-    """趋势对比必须锁定同一块盘，否则换盘后会得出错误的 stable/growing。"""
+    """趋势对比必须锁定同一块盘，否则换盘后会得出错误的 stable/growing。
+
+    优先比 uuid（换插槽不变）；uuid 形态不同（by-id ↔ serial）时，序列号能对上
+    仍算同一块盘。uuid 都对不上且序列号不同的，直接拒绝，避免"同一插槽换了另一
+    块盘"被当成同一块。
+    """
+    if cur.uuid and baseline.uuid and cur.uuid != baseline.uuid:
+        return bool(cur.serial and cur.serial == baseline.serial)
     if cur.serial and baseline.serial and cur.serial != baseline.serial:
         return False
     if cur.model and baseline.model and cur.model != baseline.model:

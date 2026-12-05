@@ -22,7 +22,15 @@
 - 命令统一入口：`sudo python3 diskguard.py <子命令>`，全量参数看 `--help`。
 - 下文的 `/dev/sdX` 是占位符。**每次写盘前先确认设备**：`lsblk -dno NAME,SIZE,MODEL,SERIAL`，再用 `lsblk /dev/sdX` 核对分区与挂载点。
 - 所有改盘动作默认 **DRY-RUN**（只打印将要执行的命令），加 `--apply` 才执行；`fix` / `mkfs` 这类需要同时加 `--yes`，`isolate-apply`、`fsck-fix` 还要手输 `DESTROY`。
-- 扫描检查点、坏块文件、方案 JSON 都以设备 `tag` 命名（序列号优先，无序列号回退设备名），换 USB 口续扫不会串盘。
+- **持久记录认 UUID，不认 `/dev/sdX`**：`/dev/sdX` 由内核按探测顺序分配，换一个 SATA/USB 口就可能变成 `sdc`，甚至和另一块盘互换。体检、扫描检查点、坏块表、分区方案、镜像、修复标记全部绑定 `serial:` / `wwn:` / `by-id:` 标识，`sdX` 只在当次执行时用来打开设备。查看与补齐：
+
+```bash
+sudo python3 diskguard.py identity             # 每块盘的稳定标识、当前节点、型号、容量
+sudo python3 diskguard.py identity --dev /dev/sdb
+sudo python3 diskguard.py identity --migrate   # 给旧记录补 uuid（只补能确认同一块盘的）
+```
+
+  标识优先级：序列号（SATA/NVMe/多数 USB 桥接都透传）→ WWN/EUI → udev by-id 名 → 无固件标识时退回 `weak:sdX`（会标 `stable=False`，换插槽后无法关联）。文件命名仍沿用 `tag`（序列号优先），历史 `badblocks_<tag>.txt` 不会失联。
 
 ---
 
@@ -175,6 +183,8 @@ sudo python3 diskguard.py rescue umount /mnt/big/rescues/<tag>/image.img
 | `E-RS-010` | 同一镜像已有任务在跑（并发锁） |
 | `E-RS-011` | 超级块损坏（会给 `e2fsck -b 8193` 备选超级块建议） |
 | `E-RS-012` | 分区号不存在 |
+| `E-RS-013` | 提取源不是只读挂载 |
+| `E-RS-014` | 镜像归属的另一块盘（uuid 不一致，拒绝续传以免混入两块盘的数据） |
 
 ---
 

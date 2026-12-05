@@ -15,7 +15,7 @@ import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-from . import __version__, cluster, isolation, repair, rescue
+from . import __version__, cluster, identity as devid, isolation, repair, rescue
 from .isolation import ScanCancelled
 from .assess import LAYER_NAMES, SYMPTOMS, Assessment, assess
 from .repair import ACTIONS, Context
@@ -174,12 +174,24 @@ def load_a(aid):
 def check_assessment_device(a, dev):
     """评估必须属于目标盘：历史评估里可能混着别的硬盘。
 
-    跨盘使用会把 B 盘的历史 UNC 当成 A 盘的坏点写进隔离区，
-    属于静默的数据风险，因此直接拒绝而不是给提示。
+    跨盘使用会把 B 盘的历史 UNC 当成 A 盘的坏点写进隔离区，属于静默的数据
+    风险，因此直接拒绝而不是给提示。归属按 uuid/序列号判定——换插槽只是改了
+    /dev 名字，盘还是同一块；同名不同盘则必须拦住。
     """
     src = (getattr(a.snapshot, "device", "") or "").strip()
-    if src and os.path.basename(src) != os.path.basename(dev):
-        die(f"评估 {src} 与目标盘 {dev} 不匹配，请选择该盘自己的评估")
+    if not src:
+        return
+    ident = devid.identity(dev)
+    level, note = devid.match({"uuid": getattr(a.snapshot, "uuid", ""),
+                               "serial": a.snapshot.serial,
+                               "device": src}, ident)
+    if level is None:
+        die(f"评估记录属于 {src}（{getattr(a.snapshot, 'uuid', '') or '无稳定标识'}），"
+            f"与当前盘 {dev}（{ident['uuid']}）不是同一块，拒绝执行。\n"
+            "  换插槽不影响识别，请确认选的是该盘自己的评估。")
+    if level == "name":
+        print(f"提示：这条评估只按 /dev 名字（{src}）匹配，无法确认同一性；"
+              "若这块盘换过插槽，建议重新体检。")
 
 
 VERDICT_SHORT = {
@@ -200,13 +212,16 @@ def list_assessments():
         path = os.path.join(ASSESS_DIR, name)
         item = {"id": name[:-5], "mtime": os.path.getmtime(path),
                 "bytes": os.path.getsize(path),
-                "verdict": "", "device": "", "errors": 0}
+                "verdict": "", "device": "", "errors": 0,
+                "uuid": "", "serial": ""}
         try:
             with open(path) as f:
                 d = json.load(f)
             s = d.get("snapshot", d)
             item["verdict"] = d.get("verdict", "")
             item["device"] = s.get("device", "")
+            item["uuid"] = s.get("uuid", "")
+            item["serial"] = s.get("serial", "")
             item["errors"] = len(s.get("errors", []))
         except Exception:
             pass
@@ -216,7 +231,9 @@ def list_assessments():
         dt = datetime.datetime.fromtimestamp(item.pop("mtime"))
         item["time"] = dt.isoformat(timespec="seconds")
         # 用户不需要记内部 ID：下拉里直接显示"时间 · 磁盘 · 坏块数 · 结论"
-        short = os.path.basename(item["device"] or "") or "未知盘"
+        # 磁盘优先显示稳定标识：sdX 换插槽就变，写在历史记录里只会误导
+        short = (devid.short(item["uuid"]) if item.get("uuid")
+                 else (os.path.basename(item["device"] or "") or "未知盘"))
         verdict = VERDICT_SHORT.get(item["verdict"], item["verdict"] or "-")
         item["device_short"] = short
         item["verdict_short"] = verdict
@@ -380,8 +397,10 @@ def assessment_detail(aid):
 
 
 def list_devices():
+    """顶栏磁盘列表。uuid 是归属依据，name 只是当前插槽名。"""
     try:
-        p = subprocess.run(["lsblk", "-J", "-o", "NAME,SIZE,MODEL,SERIAL,TYPE,MOUNTPOINT,FSTYPE"],
+        p = subprocess.run(["lsblk", "-J", "-o",
+                            "NAME,SIZE,MODEL,SERIAL,TYPE,MOUNTPOINT,FSTYPE"],
                            text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         data = json.loads(p.stdout)
     except Exception:
@@ -398,12 +417,16 @@ def list_devices():
         name = d.get("name", "")
         if name.startswith(("loop", "ram")):
             continue
+        ident = devid.identity("/dev/" + name)
         devices.append({
             "name": name,
             "path": "/dev/" + name,
             "size": d.get("size") or "",
             "model": (d.get("model") or "").strip(),
             "serial": (d.get("serial") or "").strip(),
+            "uuid": ident["uuid"],
+            "stable": ident["stable"],
+            "by_id": ident["by_id"],
             "mountpoint": d.get("mountpoint"),
             "node": os.path.exists("/dev/" + name),
         })
@@ -424,6 +447,10 @@ def fixed_state(dev):
         with open(path) as f:
             d = json.load(f)
         d["stamp"] = path
+        # 标记文件按 tag 命名；没序列号的盘 tag 就是 sdX，换盘会撞名
+        u = (d.get("uuid") or "").strip()
+        if u and u != devid.identity(dev)["uuid"]:
+            return None
         return d
     except Exception:
         return None
@@ -499,8 +526,12 @@ def device_state(dev, aid=None):
     供顶栏状态带、四步 stepper 与「执行修复」按钮使用，让前置条件在
     点击之前就可见，而不是等写完整个流程才被后端预检拒绝。
     """
+    ident = devid.identity(dev)
     state = {
         "device": dev, "root": os.geteuid() == 0,
+        "identity": {"uuid": ident["uuid"], "kind": ident["kind"],
+                     "stable": ident["stable"], "by_id": ident["by_id"],
+                     "serial": ident["serial"], "model": ident["model"]},
         "exists": os.path.exists(dev),
         "partitions": [], "fstypes": [], "mounted": [],
         "bad_count": 0, "isolated": [], "isolated_bytes": 0,
@@ -560,24 +591,55 @@ def device_state(dev, aid=None):
     if aid:
         try:
             a = load_a(aid)
-            src = (a.snapshot.device or "").strip()
-            same = (not src) or os.path.basename(src) == os.path.basename(dev)
-            state["assess"] = {"id": aid, "exists": same, "verdict": a.verdict,
-                               "errors": len(a.snapshot.errors),
-                               "device": src, "mismatch": None if same else src}
+            snap = a.snapshot
+            src = (snap.device or "").strip()
+            level, note = devid.match({"uuid": getattr(snap, "uuid", ""),
+                                       "serial": snap.serial,
+                                       "device": src}, ident)
+            same = level is not None
+            strong = level in ("uuid", "serial", "wwn")
+            state["assess"] = {
+                "id": aid, "exists": same, "verdict": a.verdict,
+                "errors": len(snap.errors), "device": src,
+                "uuid": getattr(snap, "uuid", ""), "match": level, "note": note,
+                # mismatch 只在这种情况才有值：记录看着对不上，界面要解释原因
+                "mismatch": None if strong else (src if same else src),
+                "weak": same and not strong,
+            }
         except Exception:
             pass
 
-    # 抢救：本盘是否已有镜像。按 meta.device 的 basename 匹配——镜像可能建在
-    # 别的目录下，靠 tag 猜不可靠。
+    # 抢救：本盘是否已有镜像。按 uuid 归属——镜像可能建在别的目录下，
+    # 也可能是在这块盘还叫 /dev/sdb 时建的（换插槽后名字变了）。
     state["rescue"] = {"root": RESCUE_DIR, "images": [], "current": None}
     try:
-        mine = [r for r in rescue.list_images(RESCUE_DIR)
-                if os.path.basename(r.get("device") or "") == os.path.basename(dev)]
-        state["rescue"]["images"] = mine
-        state["rescue"]["current"] = mine[0] if mine else None
+        mine = []
+        for r in rescue.list_images(RESCUE_DIR):
+            level, _note = devid.match({"uuid": r.get("uuid"), "serial": r.get("serial"),
+                                        "device": r.get("device")}, ident)
+            if level:
+                r["match"] = level
+                mine.append(r)
+        strong = [r for r in mine if r["match"] in ("uuid", "serial", "wwn")]
+        weak = [r for r in mine if r["match"] == "name"]
+        strong.sort(key=lambda r: r.get("updated") or "", reverse=True)
+        weak.sort(key=lambda r: r.get("updated") or "", reverse=True)
+        state["rescue"]["images"] = strong + weak
+        state["rescue"]["current"] = (strong + weak or [None])[0]
     except Exception:
         pass
+
+    assess_hint = "本盘还没有体检记录：到「磁盘评估」生成一次"
+    if state["assess"]["exists"]:
+        if state["assess"].get("weak"):
+            assess_hint = (f"这条记录只按 /dev 名字匹配（{state['assess']['device']}），"
+                           "换过插槽就无法确认是同一块盘，建议重新体检")
+        else:
+            assess_hint = "已关联本盘体检记录（" + (state["assess"].get("note") or "标识一致") + "）"
+    elif state["assess"].get("mismatch"):
+        assess_hint = (f"所选记录属于 {state['assess']['mismatch']}"
+                       f"（{state['assess'].get('uuid') or '无稳定标识'}），"
+                       "不是当前这块盘，已忽略")
 
     gates = [
         {"code": "root", "ok": state["root"], "label": "root 权限",
@@ -588,9 +650,7 @@ def device_state(dev, aid=None):
          "hint": ("写盘前需先卸载：" + " ".join(state["mounted"]))
                  if state["mounted"] else ""},
         {"code": "assess", "ok": state["assess"]["exists"], "label": "体检记录",
-         "hint": ("该体检记录属于 " + state["assess"]["mismatch"] + "，已自动改选本盘记录")
-                 if state["assess"].get("mismatch")
-                 else "本盘还没有体检记录：到「磁盘评估」生成一次"},
+         "hint": assess_hint},
         {"code": "scan", "ok": bool(state["bad_count"]), "label": "已有扫描结果",
          "hint": "缺失时仅用 SMART 历史 LBA，建议先扫描"},
     ]
@@ -628,15 +688,31 @@ def rescue_args(**kw):
 def _rescue_source(b):
     """校验镜像源。返回 (dev, allow_file)；dev 为 None 表示不合法。
 
+    优先用前端传来的 uuid 解析当前节点：页面可能停在换插槽之前，`/dev/sdb`
+    此刻也许已经是另一块盘，甚至是空的。uuid 解析不到就明确拒绝，不做猜测。
+
     块设备是唯一正式入口。allow_file_source 与 CLI 同名，只用于对镜像副本
     再做一次镜像（演练 / 复算覆盖率），界面不会发送这个字段。
     """
+    uuid = (b.get("uuid") or "").strip()
+    if uuid:
+        real = devid.resolve(uuid)
+        if not real:
+            return None, False
+        return real, False
     dev = (b.get("device") or "").strip()
     if re.match(r"^/dev/[A-Za-z0-9._-]+$", dev):
         return dev, False
     if b.get("allow_file_source") and os.path.isabs(dev) and os.path.isfile(dev):
         return os.path.abspath(dev), True
     return None, False
+
+
+def _source_missing_msg(b):
+    """源盘解析失败时给一句能照做的说明，而不是笼统的「不合法」。"""
+    if (b.get("uuid") or "").strip():
+        return "该磁盘当前未接入（按 UUID 找不到它）：插回同一块盘后刷新页面再试"
+    return "设备不合法"
 
 
 def rescue_image_ok(path):
@@ -1063,9 +1139,12 @@ def _run_fix(dev, a, strategy, bad_file, plan_file, bb_file, block, label,
                 ex.run(check, f"只读检查 {part}")
         if apply:
             stamp = os.path.join(PLAN_DIR, ".fixed_" + isolation.device_tag(dev) + ".json")
+            ident = devid.identity(dev)
             with open(stamp, "w") as f:
                 json.dump({"at": datetime.datetime.now().isoformat(timespec="seconds"),
-                           "device": dev, "filesystem": plan["filesystem"],
+                           "device": dev, "uuid": ident["uuid"],
+                           "serial": ident["serial"],
+                           "filesystem": plan["filesystem"],
                            "strategy": strategy, "partitions": parts,
                            "bad_count": len(blocks),
                            "label": plan.get("label")}, f, ensure_ascii=False, indent=2)
@@ -1244,18 +1323,23 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if u.path == "/api/assess":
                 dev = b["device"]
+                ident = devid.identity(dev)
                 snap = capture(dev, datetime.datetime.now().isoformat(timespec="seconds"))
                 # 基线自动取本盘上一条记录，用户不需要理解「基线」这个概念。
+                # 归属按 uuid/序列号判定：换过插槽的盘仍能接上自己的历史。
                 baseline_id = b.get("baseline")
                 if not baseline_id:
-                    tag = os.path.basename(dev)
                     for item in list_assessments():
-                        if os.path.basename(item.get("device") or "") == tag:
+                        level, _note = devid.match(
+                            {"uuid": item.get("uuid"), "serial": item.get("serial"),
+                             "device": item.get("device")}, ident)
+                        if level in ("uuid", "serial", "wwn"):
                             baseline_id = item["id"]
                             break
                 baseline = load_a(baseline_id).snapshot if baseline_id else None
                 a = assess(snap, b.get("data_value", "rebuildable"), b.get("symptoms", []), baseline)
-                aid = datetime.datetime.now().strftime("%Y%m%d-%H%M%S") + "-" + re.sub(r"[^A-Za-z0-9]", "", os.path.basename(dev))
+                aid = (datetime.datetime.now().strftime("%Y%m%d-%H%M%S") + "-"
+                       + devid.uuid_tag(ident["uuid"]))
                 with open(os.path.join(ASSESS_DIR, aid + ".json"), "w") as f:
                     json.dump(a.to_dict(), f, ensure_ascii=False, indent=2)
                 return self.send_json({"id": aid, "assessment": a.to_dict(), "report": render(a)})
@@ -1264,7 +1348,9 @@ class Handler(BaseHTTPRequestHandler):
                 a = load_a(b["id"])
                 return self.send_json({"verdict": a.verdict, "verdict_text": a.verdict_text,
                                        "trend": a.trend, "data_value": a.data_value,
-                                       "device": a.snapshot.device,
+                                       # 显示当前节点：记录里存的是采集那次的名字
+                                       "device": (devid.resolve(getattr(a.snapshot, "uuid", ""))
+                                                  or a.snapshot.device),
                                        "actions": [{"name": n, "desc": ACTIONS[n].desc,
                                                     "write": ACTIONS[n].write}
                                                    for n in repair.plan_for(a)]})
@@ -1423,7 +1509,7 @@ class Handler(BaseHTTPRequestHandler):
             if u.path == "/api/rescue/preview":
                 dev, allow_file = _rescue_source(b)
                 if dev is None:
-                    return self.send_json({"error": "设备不合法"}, 400)
+                    return self.send_json({"error": _source_missing_msg(b)}, 400)
                 ns = rescue_args(dev=dev, to=os.path.abspath(b.get("to") or RESCUE_DIR),
                                  restart=bool(b.get("restart")), apply=False,
                                  allow_file_source=allow_file)
@@ -1435,7 +1521,7 @@ class Handler(BaseHTTPRequestHandler):
             if u.path == "/api/job/rescue-image":
                 dev, allow_file = _rescue_source(b)
                 if dev is None:
-                    return self.send_json({"error": "设备不合法"}, 400)
+                    return self.send_json({"error": _source_missing_msg(b)}, 400)
                 to = os.path.abspath(b.get("to") or RESCUE_DIR)
                 # 目标盘由用户指定（可能是另一块大盘），合法性交给 check_target：
                 # 它会拒绝写回源盘、写系统盘、空间不足。
