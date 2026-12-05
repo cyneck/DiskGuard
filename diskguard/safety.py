@@ -4,6 +4,7 @@ import datetime
 import os
 import re
 import shlex
+import signal
 import stat
 import subprocess
 import sys
@@ -103,24 +104,41 @@ class Executor:
     （例如全量格式化大分区要几十分钟，用户不该只能干等）。
     """
 
-    def __init__(self, apply=False, assume_yes=False, out=None, capture=False):
+    def __init__(self, apply=False, assume_yes=False, out=None, capture=False,
+                 stream=False):
         self.apply = apply
         self.assume_yes = assume_yes
         self.out = out or print
         self.capture = capture
+        # stream：边跑边把子进程输出转成日志行。ddrescue 这类长任务的进度
+        # 是靠 \r 原地刷新输出的，必须实时读，否则界面几小时都是空白。
+        self.stream = stream
         self.proc = None
         self.cancelled = False
         self.last = ""
+        # 由调用方置位：ddrescue 这类"需要优雅收尾"的任务在终止时先发 SIGINT。
+        self.graceful_cancel = False
 
     def say(self, text=""):
         self.out(text)
 
-    def terminate(self):
-        """中止当前子命令，并在下一次返回时抛 JobCancelled。"""
+    def terminate(self, graceful=False):
+        """中止当前子命令，并在下一次返回时抛 JobCancelled。
+
+        graceful=True 先发 SIGINT 再兜底 kill：ddrescue 收到 SIGINT 才会把
+        当前进度写进 map，直接 SIGKILL 会丢掉最后一段的进度记录。
+        """
         self.cancelled = True
         p = self.proc
         if p is not None and p.poll() is None:
             try:
+                if graceful or self.graceful_cancel:
+                    p.send_signal(signal.SIGINT)
+                    try:
+                        p.wait(timeout=20)
+                        return True
+                    except subprocess.TimeoutExpired:
+                        pass
                 p.kill()
             except Exception:
                 pass
@@ -148,15 +166,19 @@ class Executor:
                 die("已取消，未执行")
         audit(f"EXEC {line}")
         popen_kw = {}
-        if self.capture:
+        if self.capture or self.stream:
             popen_kw = {"stdout": subprocess.PIPE, "stderr": subprocess.STDOUT,
                         "text": True}
         self.proc = subprocess.Popen(cmd, **popen_kw)
-        out, _ = self.proc.communicate()
+        if self.stream:
+            out = self._pump()
+        else:
+            out, _ = self.proc.communicate()
         code = self.proc.returncode
         if out:
             self.last = out.strip()
-            self.say(out.rstrip())
+            if not self.stream:
+                self.say(out.rstrip())
         self.proc = None
         if self.cancelled:
             audit(f"CANCELLED {line}")
@@ -164,6 +186,38 @@ class Executor:
         if code:
             die(f"命令失败（退出码 {code}）: {line}")
         return True
+
+    def _pump(self):
+        """流式读取子进程输出。
+
+        按 \\r 或 \\n 切行：ddrescue 的进度是原地刷新（\\r），若等到结束时
+        才 communicate()，界面在整个镜像期间都是空白。同一行重复刷新时
+        只记一次，避免日志被进度淹没。
+        """
+        lines, buf, tail = [], "", ""
+        while True:
+            ch = self.proc.stdout.read(1)
+            if not ch:
+                break
+            if ch in "\r\n":
+                line = buf.strip()
+                buf = ""
+                if not line or line == tail:
+                    continue
+                tail = line
+                lines.append(line)
+                self.say("  " + line)
+            else:
+                buf += ch
+        if buf.strip():
+            lines.append(buf.strip())
+            self.say("  " + buf.strip())
+        self.proc.wait()
+        try:
+            self.proc.stdout.close()
+        except Exception:
+            pass
+        return "\n".join(lines)
 
     def note(self, text):
         self.say(f"\n说明: {text}")

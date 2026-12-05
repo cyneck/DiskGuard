@@ -150,7 +150,9 @@ diskguard rescue report  <image> [--out FILE] [--json FILE]
 - **`--allow-file-source`**：源默认必须是块设备。加此参数才允许对镜像副本再做镜像，用于演练与复算覆盖率，审计记 `WARN FILE SOURCE`。没有它，`rescue image` 在 CI 里无法验证。
 - **`rescue report --verify` 未实现**：校验发生在 `rescue extract` 内（边复制边算 SHA-256，再逐文件比对），独立命令只会重复读一遍数据，对坏盘无益。
 
-> 本期实现 M6.1–M6.3 与 FR-01/14/15。`rescue carve`（M6.4，FR-13）与「数据抢救」UI 页（M6.5，FR-16）**本期不实现**：前者依赖未安装的 `photorec`，且产出碎片文件的决策价值低；后者排在 CLI 链路稳定之后。
+> 已实现 M6.1–M6.3、M6.5 与 FR-01/14/15/16。`rescue carve`（M6.4，FR-13）**不实现**：依赖未安装的 `photorec`，且产出碎片文件不产生决策。
+>
+> Web UI 走 `/api/rescue/*` 与 `/api/job/rescue-image`、`/api/job/rescue-extract` 六个接口，页面为「① 镜像 → ② 只读挂载 → ③ 清单 → ④ 提取 → ⑤ 报告」五步线性操作。镜像任务用 `Executor(stream=True)` 实时读 ddrescue 的 `\r` 进度行；中止发 SIGINT 而非 SIGKILL，确保 map 落盘。
 
 ### 7.2 功能需求清单
 
@@ -369,9 +371,9 @@ rescues/
 | M6.2 | `rescue mount/umount/inspect` + 失败分支 | FR-01/07/08/09 通过；四种失败分支各自给出正确错误码 | 2 天 · **已实现** |
 | M6.3 | `rescue extract/report` + 校验 | FR-10/11/12 通过；报告含三选一建议 | 1.5 天 · **已实现** |
 | M6.4 | `rescue carve` | FR-13 通过；仅白名单类型产出 | 1 天 · **本期不做** |
-| M6.5 | Web UI「数据抢救」页 | FR-16 通过；中止/续传状态正确回显 | 2 天 · **本期不做** |
+| M6.5 | Web UI「数据抢救」页 | FR-16 通过；中止/续传状态正确回显 | 已完成（2026-12-06） |
 
-本期范围确认（2026-12-06）：M6.1–M6.3 实现，M6.4/M6.5 推迟。验收方式调整为 **loop 小镜像**（稀疏文件 + GPT 双分区 + 人工构造不可读区间），不做 ≥1 TB 真盘实测——主机当前仅 89 GiB 空闲，且构造的小镜像已能覆盖全部代码路径与分支判定。
+本期范围确认（2026-12-06）：M6.1–M6.3 与 M6.5 实现，M6.4 推迟。验收方式调整为 **loop 小镜像**（稀疏文件 + GPT 双分区 + 人工构造不可读区间），不做 ≥1 TB 真盘实测——主机当前仅 89 GiB 空闲，且构造的小镜像已能覆盖全部代码路径与分支判定。
 
 ### 13.2 依赖
 
@@ -405,6 +407,22 @@ rescues/
 | 只读约束 | 挂载后查 `/proc/mounts` | 该行为 `ro,...`，loop 侧 `blockdev --setro` |
 
 回归测试：`python3 tests/test_rescue.py`，11 项全通过（map 五状态归并、覆盖率分母对齐、坏块交叉校验、四档阈值边界、评估结论查找、并发锁）。
+
+**Web UI 验收（2026-12-06）**：服务 8765 重启后逐个接口实测，链路全部打通。
+
+| 用例 | 实测 |
+|---|---|
+| `/api/rescue/list` | 返回镜像清单与目标盘剩余空间（94.2 GB） |
+| `/api/rescue/state` | 覆盖率、分区表（2 个）、挂载记录、清单、建议一次取全 |
+| `/api/job/rescue-image` | 96 MiB 演练源，44 行流式日志（含 ddrescue 的 `\r` 进度行），结果 100% |
+| 中止链路 | `Executor(stream=True)` + SIGINT：1.2 s 内报 `JobCancelled`，map 保留 |
+| `/api/rescue/mount` | 只读挂载 `/mnt/diskguard-rescue/image_img-p2`，loop `/dev/loop3` |
+| `/api/rescue/inspect` | 清单 4 文件，按类型统计正常 |
+| `/api/job/rescue-extract` | 4/4 复制，`mismatch=0`，`diff -r` 与源目录一致 |
+| `/api/rescue/report` | 生成 `report.md`，结论 `retire` |
+| 产物归属 | 提取结果自动 `chown` 回 `SUDO_UID`（1000:1000），否则用户读不到自己的数据 |
+
+UI 侧用无头浏览器渲染核对：空态、有数据态两张截图均无错位；`#rescue` 直链可用；抢救页隐藏全局四步 stepper（该页自带 ①–⑤）。
 
 **未验证项**（如实记录）：真盘长时间镜像的速率与中途断电续传、LUKS/LVM 分支的实测（缺对应夹具）、提取阶段读失败跳过（需要真实坏区）。
 
@@ -455,7 +473,7 @@ rescues/
 | FR-13 | 7.2 | `rescue carve` | 7.2 验收列 | 本期不做（M6.4） |
 | FR-14 | 10.3 | 全部 | 7.2 验收列 | 已实现（loop 验收） |
 | FR-15 | 11.2 | 全部 | 7.2 验收列 | 已实现（loop 验收） |
-| FR-16 | 7.2 | UI 抢救页 | 7.2 验收列 | 本期不做（M6.5） |
+| FR-16 | 7.2 | UI 抢救页 | 7.2 验收列 | 已实现（UI 验收） |
 
 ### 15.2 与现有模块的接入点
 
@@ -464,8 +482,8 @@ rescues/
 | `diskguard/rescue.py`（新增） | 抢救链路核心 | 全部实现：设备身份、目标校验、map 解析、覆盖率对齐、镜像/挂载/清单/提取/报告 |
 | `diskguard/cli.py` | 新增 `rescue` 子命令组与 8 个动作；`inspect` 增加镜像前置门禁 | 注册 7 个动作（无 carve）；`inspect` 对 `migrate`/`stop_power` 盘拒绝并保留 `--allow-direct` + 手输 `DESTROY` |
 | `tests/test_rescue.py`（新增） | — | 11 项纯函数回归，无第三方依赖、不需要 root |
-| `diskguard/web.py` | 新增 `/api/rescue/*` 接口 | **未改**（M6.5 本期不做），CLI 先稳定 |
-| `diskguard/ui.html` | 新增「数据抢救」面板 | **未改**（M6.5） |
+| `diskguard/web.py` | 新增 `/api/rescue/*` 接口 | 已实现：list / state / preview / mount / umount / inspect / report + 两个 job |
+| `diskguard/ui.html` | 新增「数据抢救」面板 | 已实现：五步线性操作，进度取自 map，支持中止与续传 |
 | `diskguard/repair.py` | `backup` 动作内部改为调用 rescue，避免两套 ddrescue 代码 | **未改，有意保留**：`repair backup` 是评估流程里的轻量动作（两个路径参数、无 meta），`rescue image` 是完整链路（tag 目录、meta、覆盖率、交叉校验、锁）。硬合并会让 backup 被迫依赖 rescue 的目录约定。README 已写清两者关系 |
 | `diskguard/safety.py` | 新增 rescue 专用门禁函数 | 复用现有 `Executor`/`audit`/`preflight`，未加新函数；镜像只读靠 `chmod 0444` + `blockdev --setro` |
 | `README.md` | 增加「数据抢救」章节，修正「不做数据恢复」表述 | 已改：改为「不做物理层恢复 + 提供只读抢救链路」，并链接本文档 |

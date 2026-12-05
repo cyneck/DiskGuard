@@ -177,6 +177,7 @@ details.card summary em{font-style:normal;color:var(--muted);font-size:11px;font
     <button data-panel="assess">磁盘评估</button>
     <button data-panel="repair">修复动作</button>
     <button data-panel="scan">扫描隔离</button>
+    <button data-panel="rescue">数据抢救</button>
     <button data-panel="audit">审计日志</button>
   </nav>
   <div class="spacer"></div>
@@ -369,6 +370,67 @@ details.card summary em{font-style:normal;color:var(--muted);font-size:11px;font
       <div class="card"><h3>扫描进度与方案</h3><pre id="s-log">（暂无输出）</pre></div>
     </section>
 
+    <section class="panel" id="panel-rescue">
+      <h2>数据抢救</h2>
+      <div class="card">
+        <div class="hint" style="color:#E3C58A">原盘只被顺序读一遍。挂载、遍历、提取全部在镜像副本上做——坏盘上直接只读挂载会反复读同一批坏区，加速坏区扩散。</div>
+        <div class="devline" style="margin-top:12px">源盘：<b id="r-devline">顶栏未选择</b>　·　在顶栏切换</div>
+        <div class="row">
+          <div class="col"><label>镜像保存到（需另一块盘）</label><input id="r-dir" placeholder="加载中"></div>
+          <div class="col" style="max-width:200px"><label>目标剩余空间</label><div id="r-free" class="badge" data-tip="镜像需要源盘容量 ×1.05">-</div></div>
+        </div>
+        <div style="margin-top:12px">
+          <button class="act primary" id="r-image">① 开始镜像</button>
+          <button class="act" id="r-cancel" disabled data-tip="停止 ddrescue 并保留已读进度，下次继续">中止</button>
+          <button class="act" id="r-refresh">刷新</button>
+        </div>
+        <div class="bar"><i id="r-bar"></i></div>
+        <div class="hint" id="r-msg">尚未开始</div>
+        <pre id="r-log" class="hidden" style="margin-top:12px"></pre>
+      </div>
+
+      <div class="card" id="r-card" style="display:none">
+        <h3>镜像状态</h3>
+        <div class="row">
+          <div class="col"><label>覆盖率</label><div id="r-cov" style="font-size:20px">-</div></div>
+          <div class="col"><label>状态</label><div id="r-state">-</div></div>
+          <div class="col"><label>镜像大小</label><div id="r-size">-</div></div>
+          <div class="col"><label>未救回</label><div id="r-bad">-</div></div>
+        </div>
+        <div class="bar"><i id="r-covbar"></i></div>
+        <div class="hint" id="r-reco"></div>
+        <div class="hint" id="r-unrescued" style="font-family:var(--mono);font-size:11px"></div>
+      </div>
+
+      <div class="card" id="r-ops" style="display:none">
+        <div class="row" style="align-items:flex-end">
+          <div class="col" style="max-width:260px"><label>② 分区</label><select id="r-part"></select></div>
+          <div class="col" style="max-width:220px">
+            <label>&nbsp;</label>
+            <div><button class="act" id="r-mount">只读挂载</button>
+            <button class="act" id="r-umount" disabled>卸载</button></div>
+          </div>
+          <div class="col"><label>挂载点</label><div id="r-mp" class="badge">未挂载</div></div>
+        </div>
+        <div style="margin-top:16px;border-top:1px solid var(--line);padding-top:12px">
+          <button class="act" id="r-inspect">③ 查看文件清单</button>
+          <span class="hint" id="r-manifest" style="display:inline-block;margin-left:8px"></span>
+        </div>
+        <div style="margin-top:12px;border-top:1px solid var(--line);padding-top:12px">
+          <div class="row">
+            <div class="col"><label>④ 提取到</label><input id="r-to" placeholder="默认：镜像目录 / extracted"></div>
+            <div class="col" style="max-width:180px"><label>&nbsp;</label><div><button class="act primary" id="r-extract">开始提取</button></div></div>
+          </div>
+          <div class="hint">按常用文档 / 图片 / 压缩包白名单提取，单文件上限 512 MiB；逐文件 SHA-256 校验。</div>
+        </div>
+        <div style="margin-top:12px;border-top:1px solid var(--line);padding-top:12px">
+          <button class="act" id="r-report">⑤ 生成抢救报告</button>
+          <span class="hint" id="r-report-msg" style="display:inline-block;margin-left:8px"></span>
+        </div>
+        <pre id="r-out" class="hidden" style="margin-top:12px"></pre>
+      </div>
+    </section>
+
     <section class="panel" id="panel-audit">
       <h2>审计日志</h2>
       <div class="card"><button class="act" id="u-refresh">刷新日志</button><pre id="u-log" style="margin-top:12px"></pre></div>
@@ -392,9 +454,12 @@ function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;',
 function nav(name){
   document.querySelectorAll('.panel').forEach(p=>p.classList.toggle('on',p.id==='panel-'+name));
   document.querySelectorAll('.nav button').forEach(b=>b.classList.toggle('on',b.dataset.panel===name));
-  $('crumb').textContent={overview:'概览',assess:'磁盘评估',repair:'修复动作',scan:'扫描隔离',audit:'审计日志'}[name];
+  $('crumb').textContent={overview:'概览',assess:'磁盘评估',repair:'修复动作',scan:'扫描隔离',rescue:'数据抢救',audit:'审计日志'}[name];
+  // 抢救页有自己的 ①–⑤ 步骤，全局的「体检→扫描→处置→验收」在那里只是噪音。
+  $('stepper').style.display=(name==='rescue')?'none':'';
   if(name==='audit'){loadAudit();loadJobs();}
   if(name==='scan')loadScanStatus();
+  if(name==='rescue')loadRescue();
   if(name==='repair'){loadDeviceState(); if(!LAY)loadLayout();}
 }
 document.querySelectorAll('.nav button').forEach(b=>b.onclick=()=>nav(b.dataset.panel));
@@ -413,6 +478,7 @@ async function loadDevices(){
   syncDev();
   loadAssessments();
   loadScanStatus();
+  loadRescue();
 }
 // 顶栏是唯一的磁盘选择入口：三块面板共用同一个值，避免各页各选一遍选错盘。
 function syncDev(){
@@ -422,7 +488,7 @@ function syncDev(){
     el.innerHTML=`<option value="${esc(dev)}">${esc(dev)}</option>`;
     el.value=dev;
   }
-  for(const id of ['a-devline','s-devline','f-devline']){
+  for(const id of ['a-devline','s-devline','f-devline','r-devline']){
     const el=$(id); if(el) el.textContent=dev||'顶栏未选择';
   }
 }
@@ -433,7 +499,7 @@ async function applyDevice(dev){
   $('f-msg').textContent=''; $('f-gatewhy').textContent='';
   syncDev();
   await loadAssessments();
-  loadScanStatus(); loadDeviceState(); loadLayout();
+  loadScanStatus(); loadDeviceState(); loadLayout(); loadRescue();
 }
 $('g-dev').addEventListener('change',()=>applyDevice($('g-dev').value));
 async function loadStatus(){
@@ -1047,7 +1113,11 @@ async function unmountAll(){
 function humanBytes(b){
   if(!b) return '-';
   const g=b/1024**3;
-  return g>=10?g.toFixed(1)+' GiB':g.toFixed(2)+' GiB';
+  if(g>=10) return g.toFixed(1)+' GiB';
+  if(g>=1) return g.toFixed(2)+' GiB';
+  const m=b/1024**2;
+  if(m>=1) return m.toFixed(1)+' MiB';
+  return (b/1024).toFixed(0)+' KiB';
 }
 function mountHint(p){
   const src=p.path||('/dev/'+p.name);
@@ -1342,7 +1412,205 @@ function poll(jid,logId,msgId,onDone){
 }
 $('u-refresh').onclick=loadAudit;
 $('j-refresh').onclick=loadJobs;
+// ------------------------------------------------------------------ 数据抢救
+let RESCUE=null, RSTATE=null, RJID=null, RTIMER=null;
+
+function rcPct(st){
+  const c=st&&st.coverage&&st.coverage.coverage;
+  return c?c.rescued:null;
+}
+function rcState(s){
+  return {new:'未开始',imaging:'写入中',complete:'已完成',interrupted:'已中止',
+          unknown:'未知'}[s]||s;
+}
+async function loadRescue(){
+  const dev=$('g-dev').value||'';
+  $('r-devline').textContent=dev||'顶栏未选择';
+  try{
+    const d=await api('/api/rescue/list');
+    if(!$('r-dir').value)$('r-dir').value=d.root;
+    $('r-free').textContent=humanBytes(d.free_bytes);
+    const img=(d.images||[]).find(x=>(x.device||'').split('/').pop()===dev.split('/').pop());
+    if(!img){
+      RESCUE=null; RSTATE=null;
+      $('r-card').style.display='none'; $('r-ops').style.display='none';
+      $('r-msg').textContent=dev?'本盘还没有镜像：点「① 开始镜像」':'请先在顶栏选择磁盘';
+      $('r-bar').style.width='0%';
+      return;
+    }
+    RESCUE=img;
+    renderRescue(await api('/api/rescue/state?image='+encodeURIComponent(img.image)));
+  }catch(e){$('r-msg').textContent='读取失败: '+e.message}
+}
+function renderRescue(st){
+  RSTATE=st;
+  $('r-card').style.display='block';
+  const r=rcPct(st);
+  $('r-cov').textContent=r!=null?(r*100).toFixed(2)+'%':'-';
+  $('r-covbar').style.width=(r!=null?r*100:0)+'%';
+  $('r-bar').style.width=(r!=null?r*100:0)+'%';
+  $('r-state').textContent=rcState(st.state);
+  $('r-size').textContent=humanBytes(st.image_bytes);
+  const ur=(st.coverage&&st.coverage.unrescued)||[];
+  const badPct=st.coverage&&st.coverage.coverage?st.coverage.coverage.bad+st.coverage.coverage.nontried:0;
+  $('r-bad').textContent=ur.length?ur.length+' 段 · '+(badPct*100).toFixed(2)+'%':'无';
+  $('r-reco').textContent=(st.recommend&&st.recommend.head)||'';
+  $('r-unrescued').textContent=ur.length
+    ? '未救回（512B LBA）：'+ur.slice(0,6).map(x=>
+        Math.floor(x[0]/512)+'–'+Math.floor(x[1]/512)+'（'+humanBytes(x[1]-x[0])+'）'
+      ).join('，')+(ur.length>6?' … 共 '+ur.length+' 段':'')
+    : '';
+
+  // 镜像还在写时不给挂载入口：半成品挂上去只会读到零。
+  const ready=st.state!=='imaging'&&st.state!=='new';
+  $('r-ops').style.display=ready?'block':'none';
+  if(!ready)return;
+
+  const sel=$('r-part'), cur=sel.value;
+  sel.innerHTML=(st.partition_table||[]).map(p=>
+    `<option value="${p.index}">分区 ${p.index} · ${humanBytes(p.size_bytes)}${p.label?' · '+esc(p.label):''}</option>`
+  ).join('')||'<option value="">（镜像内无分区表）</option>';
+  if(cur)sel.value=cur;
+
+  const mp=st.mount&&st.mount.mountpoint;
+  $('r-mp').textContent=mp||'未挂载';
+  $('r-mp').className='badge'+(mp?' ready':'');
+  $('r-umount').disabled=!mp;
+  $('r-inspect').disabled=!mp;
+  const m=st.manifest;
+  $('r-manifest').textContent=m
+    ? `已生成：${m.files} 个文件 · ${humanBytes(m.total_bytes)}`
+    : '未生成（先挂载）';
+  $('r-extract').disabled=!(mp&&m);
+  $('r-to').placeholder=(st.image||'').replace(/image\.img$/,'')+'extracted';
+}
+async function reloadCoverage(){
+  try{
+    const d=await api('/api/rescue/list');
+    const img=(d.images||[]).find(x=>(x.device||'').split('/').pop()===($('g-dev').value||'').split('/').pop());
+    if(img&&img.coverage!=null){
+      $('r-bar').style.width=(img.coverage*100)+'%';
+      $('r-cov').textContent=(img.coverage*100).toFixed(2)+'%';
+    }
+  }catch(e){}
+}
+function pollRescue(jid){
+  if(RTIMER)clearInterval(RTIMER);
+  RJID=jid; $('r-cancel').disabled=false;
+  $('r-log').classList.remove('hidden');
+  RTIMER=setInterval(async()=>{
+    try{
+      const d=await api('/api/job?id='+jid);
+      $('r-log').textContent=(d.log||[]).slice(-40).join('\n');
+      $('r-log').scrollTop=$('r-log').scrollHeight;
+      $('r-msg').textContent='镜像中 · '+d.state+' · 输出 '+(d.log||[]).length+' 行（进度取自 map）';
+      reloadCoverage();
+      if(d.state!=='running'){
+        clearInterval(RTIMER);RTIMER=null;RJID=null;$('r-cancel').disabled=true;
+        if(d.error)$('r-msg').textContent='错误: '+d.error;
+        else $('r-msg').textContent=d.state==='cancelled'
+          ? '镜像已中止，进度已保存，再次点击会续传'
+          : '镜像完成，继续下一步：只读挂载';
+        loadRescue();
+      }
+    }catch(e){
+      clearInterval(RTIMER);RTIMER=null;RJID=null;$('r-cancel').disabled=true;
+      $('r-msg').textContent='错误: '+e.message;
+    }
+  },2000);
+}
+$('r-image').onclick=async()=>{
+  if(!$('g-dev').value){$('r-msg').textContent='请先在顶栏选择磁盘';return}
+  $('r-msg').textContent='提交镜像任务 ...';
+  try{
+    const d=await api('/api/job/rescue-image',{method:'POST',body:JSON.stringify({
+      device:$('g-dev').value, to:$('r-dir').value})});
+    $('r-log').textContent='任务已提交: '+d.job;
+    pollRescue(d.job);
+  }catch(e){$('r-msg').textContent='错误: '+e.message}
+};
+$('r-cancel').onclick=async()=>{
+  try{
+    const d=await api('/api/job/cancel',{method:'POST',body:'{}'});
+    $('r-msg').textContent='已请求中止'+(d.killed_process?'（已发信号）':'');
+  }catch(e){$('r-msg').textContent='取消失败: '+e.message}
+};
+$('r-refresh').onclick=loadRescue;
+$('r-mount').onclick=async()=>{
+  if(!RESCUE)return;
+  $('r-msg').textContent='挂载中 ...';
+  try{
+    const d=await api('/api/rescue/mount',{method:'POST',body:JSON.stringify({
+      image:RESCUE.image, part:$('r-part').value})});
+    $('r-msg').textContent=d.text||'已挂载';
+    loadRescue();
+  }catch(e){$('r-msg').textContent=e.message}
+};
+$('r-umount').onclick=async()=>{
+  if(!RESCUE)return;
+  try{
+    const d=await api('/api/rescue/umount',{method:'POST',body:JSON.stringify({image:RESCUE.image})});
+    $('r-msg').textContent=d.text||'已卸载';
+    loadRescue();
+  }catch(e){$('r-msg').textContent=e.message}
+};
+$('r-inspect').onclick=async()=>{
+  if(!RESCUE)return;
+  $('r-out').classList.remove('hidden');
+  $('r-out').textContent='扫描目录中 ...';
+  try{
+    const d=await api('/api/rescue/inspect',{method:'POST',body:JSON.stringify({
+      image:RESCUE.image, part:$('r-part').value, head:40})});
+    $('r-out').textContent=d.text||'（无输出）';
+    loadRescue();
+  }catch(e){$('r-out').textContent=e.message}
+};
+$('r-extract').onclick=async()=>{
+  if(!RESCUE)return;
+  $('r-msg').textContent='提交提取任务 ...';
+  try{
+    const d=await api('/api/job/rescue-extract',{method:'POST',body:JSON.stringify({
+      image:RESCUE.image, to:$('r-to').value||undefined})});
+    $('r-out').classList.remove('hidden');
+    $('r-out').textContent='任务已提交: '+d.job+'\n目标: '+d.to;
+    pollRescueExtract(d.job);
+  }catch(e){$('r-msg').textContent='错误: '+e.message}
+};
+function pollRescueExtract(jid){
+  if(RTIMER)clearInterval(RTIMER);
+  RJID=jid;
+  RTIMER=setInterval(async()=>{
+    try{
+      const d=await api('/api/job?id='+jid);
+      $('r-out').textContent=(d.log||[]).slice(-40).join('\n');
+      $('r-out').scrollTop=$('r-out').scrollHeight;
+      if(d.state!=='running'){
+        clearInterval(RTIMER);RTIMER=null;RJID=null;
+        if(d.error)$('r-out').textContent='错误: '+d.error;
+        else $('r-out').textContent=(d.log||[]).join('\n');
+        loadRescue();
+      }
+    }catch(e){clearInterval(RTIMER);RTIMER=null;RJID=null;$('r-out').textContent='错误: '+e.message}
+  },1500);
+}
+$('r-report').onclick=async()=>{
+  if(!RESCUE)return;
+  $('r-report-msg').textContent='生成中 ...';
+  try{
+    const d=await api('/api/rescue/report',{method:'POST',body:JSON.stringify({image:RESCUE.image})});
+    $('r-report-msg').textContent='已生成：'+d.path;
+    $('r-out').classList.remove('hidden');
+    $('r-out').textContent=(d.recommend&&d.recommend.head?d.recommend.head+'\n\n':'')+(d.report||d.text||'');
+    loadRescue();
+  }catch(e){$('r-report-msg').textContent='失败: '+e.message}
+};
+
 loadStatus(); loadDevices(); loadAudit(); loadAssessments(); renderPicks('ext4'); loadLayout();
+// 支持 #rescue / #scan 这类直链，刷新后停在同一页。
+{
+  const h=(location.hash||'').replace('#','');
+  if(h && document.getElementById('panel-'+h)) nav(h);
+}
 </script>
 </body>
 </html>

@@ -22,7 +22,7 @@ import stat
 import subprocess
 from contextlib import contextmanager
 
-from .safety import Executor, audit, die, preflight, require_root
+from .safety import Executor, JobCancelled, audit, die, preflight, require_root
 
 SCHEMA = "diskguard/rescue/1"
 
@@ -36,6 +36,10 @@ SPACE_FACTOR_EXTRACT = 1.15
 
 MOUNT_ROOT = "/mnt/diskguard-rescue"
 SKIP_DIRS = {"$RECYCLE.BIN", "System Volume Information", ".Trash-1000"}
+
+# 当前正在跑的 Executor。Web UI 需要它来中止 ddrescue（发 SIGINT 让它写完 map），
+# 而 Executor 是在 cmd_image 内部创建的，外面拿不到引用。
+CURRENT_EXEC = {"ex": None}
 
 # 与 migrate 子命令保持同一份白名单，避免两条链路"能不能搬"判断不一致。
 DEFAULT_EXTS = [".doc", ".docx", ".pdf", ".txt", ".md", ".xls", ".xlsx", ".ppt",
@@ -526,7 +530,10 @@ def cmd_image(args):
         meta.update({"device": dev, "capacity_bytes": cap, "state": "imaging"})
         save_meta(image, meta)
 
-        ex = Executor(apply=True, assume_yes=args.yes)
+        ex = Executor(apply=True, assume_yes=args.yes,
+                      stream=getattr(args, "stream", False))
+        ex.graceful_cancel = True   # ddrescue 需要 SIGINT 才会把进度写进 map
+        CURRENT_EXEC["ex"] = ex
         audit(f"RESCUE IMAGE START {dev} -> {rdir}")
         interrupted = False
         try:
@@ -551,7 +558,7 @@ def cmd_image(args):
                 "seconds": int((datetime.datetime.now() - t0).total_seconds()),
                 "retries": args.retries,
             })
-        except KeyboardInterrupt:
+        except (KeyboardInterrupt, JobCancelled):
             interrupted = True
             # ddrescue 收到 SIGINT 会写完 map 再退出；先等它落盘，否则会读到旧 map。
             if ex.proc is not None and ex.proc.poll() is None:
@@ -559,7 +566,7 @@ def cmd_image(args):
                     ex.proc.wait(timeout=60)
                 except Exception:
                     ex.proc.kill()
-            print("\n已中断。ddrescue 已保存 map，再次执行同一命令会从断点续传。")
+            print("\n已中止。ddrescue 已保存 map，再次执行同一命令会从断点续传。")
         except SystemExit:
             meta["state"] = "interrupted"
             save_meta(image, meta)
@@ -601,6 +608,9 @@ def cmd_image(args):
 
         if interrupted:
             audit(f"RESCUE IMAGE CANCEL {ident['tag']} {meta['state']}")
+            if getattr(args, "stream", False):
+                # 网页点「中止」不是失败：map 已落盘，续跑就接着读。
+                raise JobCancelled("镜像已中止，进度已写入 map，重新执行会续传")
             raise SystemExit(130)
         print(f"\n镜像已就绪: {image}（只读 0444）")
         print(f"下一步: diskguard rescue mount {image} --part 1")
@@ -775,30 +785,123 @@ def cmd_umount(args):
     print(f"{target} 没有 diskguard 的挂载记录，也未挂载")
 
 
-def cmd_list(args):
-    base = os.path.abspath(args.dir)
+def list_images(base):
+    """结构化镜像清单。CLI 与 Web UI 共用一份，避免两处口径不一致。"""
+    base = os.path.abspath(base)
     if not os.path.isdir(base):
-        fail("E-RS-004", f"目录不存在: {base}")
-    rows = []
+        return []
+    out = []
     for name in sorted(os.listdir(base)):
-        rdir = os.path.join(base, name)
-        if not os.path.isdir(rdir):
-            continue
-        image = os.path.join(rdir, "image.img")
+        image = os.path.join(base, name, "image.img")
         if not os.path.exists(image):
             continue
         meta = load_meta(image) or {}
         cov = (meta.get("coverage") or {}).get("rescued")
-        size = os.path.getsize(image)
-        rows.append((name, meta.get("state", "unknown"),
-                     f"{cov*100:.1f}%" if cov is not None else "-",
-                     fmt_bytes(size), meta.get("updated", "-")))
+        if cov is None:
+            # 中断时 meta 可能落后于 map，直接解析 map 才对得上真实进度。
+            m = parse_map(image + ".map")
+            if m:
+                cap = meta.get("capacity_bytes") or os.path.getsize(image)
+                cov = align_coverage(m, cap)["coverage"]["rescued"]
+        out.append({
+            "tag": name,
+            "image": image,
+            "device": meta.get("device"),
+            "model": meta.get("model"),
+            "serial": meta.get("serial"),
+            "state": meta.get("state", "unknown"),
+            "capacity_bytes": meta.get("capacity_bytes") or 0,
+            "image_bytes": os.path.getsize(image),
+            "coverage": cov,
+            "unrescued": meta.get("unrescued") or [],
+            "updated": meta.get("updated"),
+            "has_manifest": os.path.exists(sidecar(image, "manifest.json")),
+            "has_verify": os.path.exists(sidecar(image, "verify.json")),
+            "mountpoint": (load_mounts(image) or {}).get("mountpoint"),
+        })
+    return out
+
+
+def image_state(image):
+    """单镜像的完整状态：meta / 覆盖率 / 分区 / 挂载 / 清单 / 校验 / 建议。
+
+    只读，不写盘，供 Web UI 的一次请求渲染整张卡片。
+    """
+    image = resolve_image(image)
+    meta = load_meta(image) or {}
+    cap = meta.get("capacity_bytes") or os.path.getsize(image)
+
+    cov = parse_map(image + ".map")
+    if cov:
+        cov = align_coverage(cov, cap)
+
+    parts = []
+    try:
+        parts = [{"index": p["index"], "start_lba": p["start_lba"],
+                  "size_bytes": p["size_bytes"], "label": p["label"]}
+                 for p in read_partition_table(image)]
+    except SystemExit:
+        parts = []
+
+    mounts = load_mounts(image) or {}
+    mp = mounts.get("mountpoint")
+    if mp and not os.path.ismount(mp):
+        mp = None            # 记录还在但已卸载，别让界面显示一个假挂载点
+
+    manifest = None
+    try:
+        with open(sidecar(image, "manifest.json")) as f:
+            m = json.load(f)
+        manifest = {"total_files": m.get("total_files", 0),
+                    "total_bytes": sum(r["size"] for r in m.get("files", [])),
+                    "files": len(m.get("files", [])),
+                    "mountpoint": m.get("mountpoint"),
+                    "at": m.get("at")}
+    except (OSError, ValueError):
+        pass
+
+    verify = None
+    try:
+        with open(sidecar(image, "verify.json")) as f:
+            verify = json.load(f)
+    except (OSError, ValueError):
+        pass
+
+    key, head, reasons = recommend(cov, verify, manifest)
+    return {
+        "image": image, "tag": os.path.basename(os.path.dirname(image)),
+        "state": meta.get("state", "unknown"),
+        "device": meta.get("device"), "model": meta.get("model"),
+        "serial": meta.get("serial"), "capacity_bytes": cap,
+        "image_bytes": os.path.getsize(image),
+        "started": meta.get("started"), "updated": meta.get("updated"),
+        "stages": meta.get("stages") or [],
+        "coverage": cov,
+        "partition_table": parts,
+        "mount": {"mountpoint": mp, "part": mounts.get("part"),
+                  "fstype": mounts.get("fstype"), "loop": mounts.get("loop")}
+                 if mp else None,
+        "manifest": manifest, "verify": verify,
+        "recommend": {"key": key, "head": head, "reasons": reasons},
+        "report": sidecar(image, "report.md")
+                  if os.path.exists(sidecar(image, "report.md")) else None,
+    }
+
+
+def cmd_list(args):
+    base = os.path.abspath(args.dir)
+    if not os.path.isdir(base):
+        fail("E-RS-004", f"目录不存在: {base}")
+    rows = list_images(base)
     if not rows:
         print(f"{base} 下没有镜像")
         return
     print(f"{'tag':32} {'状态':12} {'覆盖率':>8} {'镜像大小':>10}  更新时间")
     for r in rows:
-        print(f"{r[0]:32} {r[1]:12} {r[2]:>8} {r[3]:>10}  {r[4]}")
+        cov = r["coverage"]
+        pct = f"{cov*100:.1f}%" if cov is not None else "-"
+        print(f"{r['tag']:32} {r['state']:12} {pct:>8} "
+              f"{fmt_bytes(r['image_bytes']):>10}  {r['updated'] or '-'}")
 
 
 # --------------------------------------------------------------------------- inspect

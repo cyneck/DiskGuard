@@ -15,7 +15,7 @@ import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-from . import __version__, cluster, isolation, repair
+from . import __version__, cluster, isolation, repair, rescue
 from .isolation import ScanCancelled
 from .assess import LAYER_NAMES, SYMPTOMS, Assessment, assess
 from .repair import ACTIONS, Context
@@ -29,6 +29,10 @@ ROOT = os.path.dirname(HERE)
 ASSESS_DIR = os.path.join(ROOT, "assessments")
 PLAN_DIR = os.path.join(ROOT, "plans")
 UI_FILE = os.path.join(HERE, "ui.html")
+# 镜像默认落在用户主目录，不放进仓库：一张 1TB 盘的镜像会直接撑爆工作区。
+# 需要放到大盘上时用 DISKGUARD_RESCUE_DIR 或界面里的输入框指定。
+RESCUE_DIR = os.path.abspath(os.environ.get("DISKGUARD_RESCUE_DIR")
+                             or os.path.expanduser("~/diskguard-rescue"))
 
 for d in (ASSESS_DIR, PLAN_DIR):
     os.makedirs(d, exist_ok=True)
@@ -81,6 +85,13 @@ class JobManager:
         try:
             job.result = fn(lambda line: job.log.append(str(line)))
             job.state = "done"
+        except rescue.RescueError as e:
+            # 抢救链路的错误自带错误码与多行处置建议：全量进日志，
+            # 状态行只取首行，避免把一整段建议塞进徽标。
+            job.state = "error"
+            job.log.extend(str(e).splitlines())
+            job.error = str(e).splitlines()[0]
+            audit(f"JOB {job.id} RESCUE {e.code}")
         except ScanCancelled as e:
             job.state = "cancelled"
             job.log.append(str(e))
@@ -546,6 +557,17 @@ def device_state(dev, aid=None):
         except Exception:
             pass
 
+    # 抢救：本盘是否已有镜像。按 meta.device 的 basename 匹配——镜像可能建在
+    # 别的目录下，靠 tag 猜不可靠。
+    state["rescue"] = {"root": RESCUE_DIR, "images": [], "current": None}
+    try:
+        mine = [r for r in rescue.list_images(RESCUE_DIR)
+                if os.path.basename(r.get("device") or "") == os.path.basename(dev)]
+        state["rescue"]["images"] = mine
+        state["rescue"]["current"] = mine[0] if mine else None
+    except Exception:
+        pass
+
     gates = [
         {"code": "root", "ok": state["root"], "label": "root 权限",
          "hint": "需以 sudo 启动 UI"},
@@ -565,6 +587,101 @@ def device_state(dev, aid=None):
     # 扫描结果缺失不算阻断：仍可用 SMART 历史坏点生成计划。
     state["ready"] = all(g["ok"] for g in gates if g["code"] != "scan")
     return state
+
+
+# --------------------------------------------------------------- 数据抢救（rescue）
+
+RESCUE_DEFAULTS = dict(
+    dev=None, to=None, retries=rescue.DEFAULT_RETRIES,
+    timeout=rescue.DEFAULT_TIMEOUT, restart=False, bad_file=None,
+    allow_mounted=False, allow_file_source=False, apply=False, yes=False,
+    stream=False, image=None, part=None, mountpoint=None, out=None,
+    head=40, max_files=0, max_size_mib=512, manifest=None, exts=None,
+    json=None, target=None, dir=None,
+)
+
+
+def rescue_args(**kw):
+    """把 Web 请求拼成 rescue.cmd_* 需要的 Namespace。
+
+    复用同一条 CLI 实现、不另写一套：抢救链路里全是「顺序读、遇坏跳过、
+    只读挂载」这类硬约束，两套实现迟早走偏。
+    """
+    a = dict(RESCUE_DEFAULTS)
+    a["include_large"] = []
+    a["exts"] = list(rescue.DEFAULT_EXTS)
+    a.update(kw)
+    return argparse.Namespace(**a)
+
+
+def _rescue_source(b):
+    """校验镜像源。返回 (dev, allow_file)；dev 为 None 表示不合法。
+
+    块设备是唯一正式入口。allow_file_source 与 CLI 同名，只用于对镜像副本
+    再做一次镜像（演练 / 复算覆盖率），界面不会发送这个字段。
+    """
+    dev = (b.get("device") or "").strip()
+    if re.match(r"^/dev/[A-Za-z0-9._-]+$", dev):
+        return dev, False
+    if b.get("allow_file_source") and os.path.isabs(dev) and os.path.isfile(dev):
+        return os.path.abspath(dev), True
+    return None, False
+
+
+def rescue_image_ok(path):
+    """已存在镜像的访问校验。
+
+    只接受 `<目录>/image.img` 且目录名是安全字符：这样接口不会被用来读取
+    任意文件，同时允许镜像建在 DISKGUARD_RESCUE_DIR 以外的盘上。
+    """
+    real = os.path.abspath(path)
+    parent = os.path.basename(os.path.dirname(real))
+    return (os.path.basename(real) == "image.img"
+            and re.match(r"^[A-Za-z0-9._-]+$", parent or "") is not None
+            and os.path.exists(real))
+
+
+def rescue_text(fn, ns):
+    """调用 CLI 实现并收回它的 stdout，用作界面上的日志正文。"""
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        fn(ns)
+    return buf.getvalue()
+
+
+def rescue_image_job(ns, log):
+    try:
+        with contextlib.redirect_stdout(LogWriter(log)):
+            rescue.cmd_image(ns)
+    finally:
+        rescue.CURRENT_EXEC["ex"] = None
+
+
+def rescue_extract_job(ns, log):
+    try:
+        with contextlib.redirect_stdout(LogWriter(log)):
+            rescue.cmd_extract(ns)
+    finally:
+        _hand_back(ns.to)
+
+
+def _hand_back(path):
+    """把提取结果的所有权交还给启动 UI 的普通用户。
+
+    UI 以 sudo 运行，抢救出来的文件若留在 root 名下，用户要么读不到、
+    要么删不掉——抢救等于白做。镜像目录仍保持 root 0700（那是证据），
+    只把提取产物交还。
+    """
+    uid = os.environ.get("SUDO_UID")
+    gid = os.environ.get("SUDO_GID") or uid
+    if not uid or os.geteuid() != 0 or not os.path.isdir(path):
+        return
+    for base, _dirs, files in os.walk(path):
+        for item in [base] + [os.path.join(base, f) for f in files]:
+            try:
+                os.chown(item, int(uid), int(gid))
+            except OSError:
+                pass
 
 
 def required_phrase(names):
@@ -927,6 +1044,29 @@ class Handler(BaseHTTPRequestHandler):
                 margin_mib=qint(q, "margin_mib", 0) or None,
                 max_parts=max(1, qint(q, "max_parts", isolation.MAX_PARTS)))
             return self.send_json(res)
+        if u.path == "/api/rescue/list":
+            base = os.path.abspath(q.get("dir", [""])[0] or RESCUE_DIR)
+            try:
+                images = rescue.list_images(base)
+            except Exception as e:
+                return self.send_json({"error": f"读取镜像目录失败: {e}"}, 400)
+            probe = RESCUE_DIR if os.path.isdir(RESCUE_DIR) else os.path.expanduser("~")
+            try:
+                free = rescue.free_bytes(probe)
+            except Exception:
+                free = 0
+            return self.send_json({"root": RESCUE_DIR, "dir": base,
+                                   "free_bytes": free, "images": images})
+        if u.path == "/api/rescue/state":
+            image = (q.get("image", [""])[0] or "").strip()
+            if not image:
+                return self.send_json({"error": "缺少 image"}, 400)
+            if not rescue_image_ok(image):
+                return self.send_json({"error": "镜像路径不合法"}, 400)
+            try:
+                return self.send_json(rescue.image_state(image))
+            except rescue.RescueError as e:
+                return self.send_json({"error": str(e), "code": e.code}, 400)
         if u.path == "/api/audit":
             n = int(q.get("n", ["50"])[0])
             if not os.path.exists(AUDIT_LOG):
@@ -1120,13 +1260,129 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json(
                     {"error": f"挂载失败：{err}"}, 400)
 
+            # ---------------------------------------------------------- 数据抢救
+            if u.path == "/api/rescue/preview":
+                dev, allow_file = _rescue_source(b)
+                if dev is None:
+                    return self.send_json({"error": "设备不合法"}, 400)
+                ns = rescue_args(dev=dev, to=os.path.abspath(b.get("to") or RESCUE_DIR),
+                                 restart=bool(b.get("restart")), apply=False,
+                                 allow_file_source=allow_file)
+                try:
+                    return self.send_json({"text": rescue_text(rescue.cmd_image, ns)})
+                except rescue.RescueError as e:
+                    return self.send_json({"error": str(e), "code": e.code}, 400)
+
+            if u.path == "/api/job/rescue-image":
+                dev, allow_file = _rescue_source(b)
+                if dev is None:
+                    return self.send_json({"error": "设备不合法"}, 400)
+                to = os.path.abspath(b.get("to") or RESCUE_DIR)
+                # 目标盘由用户指定（可能是另一块大盘），合法性交给 check_target：
+                # 它会拒绝写回源盘、写系统盘、空间不足。
+                if to == "/" or len(to.strip("/").split("/")) < 2:
+                    return self.send_json({"error": f"镜像目录不合法: {to}"}, 400)
+                ns = rescue_args(dev=dev, to=to, apply=True, yes=True, stream=True,
+                                 restart=bool(b.get("restart")),
+                                 allow_file_source=allow_file,
+                                 bad_file=b.get("bad_file") or None)
+                try:
+                    job = JOBS.start("rescue-image",
+                                     lambda log: rescue_image_job(ns, log))
+                except RuntimeError as e:
+                    return self.send_json({"error": str(e)}, 400)
+                return self.send_json({"job": job.id})
+
+            if u.path in ("/api/rescue/mount", "/api/rescue/umount"):
+                image = (b.get("image") or "").strip()
+                if not image or not rescue_image_ok(image):
+                    return self.send_json({"error": "镜像路径不合法"}, 400)
+                try:
+                    if u.path == "/api/rescue/umount":
+                        text = rescue_text(rescue.cmd_umount,
+                                           rescue_args(target=image))
+                        return self.send_json({"ok": True, "text": text})
+                    part = b.get("part")
+                    ns = rescue_args(image=image,
+                                     part=int(part) if part not in (None, "") else None)
+                    text = rescue_text(rescue.cmd_mount, ns)
+                    rec = rescue.load_mounts(rescue.resolve_image(image)) or {}
+                    return self.send_json({"ok": True, "text": text,
+                                           "mountpoint": rec.get("mountpoint"),
+                                           "loop": rec.get("loop"),
+                                           "fstype": rec.get("fstype")})
+                except rescue.RescueError as e:
+                    return self.send_json({"error": str(e), "code": e.code}, 400)
+                except SystemExit as e:
+                    return self.send_json({"error": str(e)}, 400)
+
+            if u.path == "/api/rescue/inspect":
+                image = (b.get("image") or "").strip()
+                if not image or not rescue_image_ok(image):
+                    return self.send_json({"error": "镜像路径不合法"}, 400)
+                part = b.get("part")
+                ns = rescue_args(image=image, head=int(b.get("head") or 40),
+                                 max_files=int(b.get("max_files") or 0),
+                                 part=int(part) if part not in (None, "") else None)
+                try:
+                    text = rescue_text(rescue.cmd_inspect, ns)
+                except rescue.RescueError as e:
+                    return self.send_json({"error": str(e), "code": e.code}, 400)
+                except SystemExit as e:
+                    return self.send_json({"error": str(e)}, 400)
+                st = rescue.image_state(image)
+                return self.send_json({"ok": True, "text": text,
+                                       "manifest": st.get("manifest")})
+
+            if u.path == "/api/job/rescue-extract":
+                image = (b.get("image") or "").strip()
+                if not image or not rescue_image_ok(image):
+                    return self.send_json({"error": "镜像路径不合法"}, 400)
+                img = rescue.resolve_image(image)
+                mp = rescue.sidecar(img, "manifest.json")
+                if not os.path.exists(mp):
+                    return self.send_json(
+                        {"error": "还没有文件清单：先点「查看清单」生成"}, 400)
+                to = os.path.abspath(b.get("to") or
+                                     os.path.join(os.path.dirname(img), "extracted"))
+                ns = rescue_args(image=img, manifest=mp, to=to, apply=True,
+                                 exts=b.get("exts") or list(rescue.DEFAULT_EXTS),
+                                 include_large=b.get("include_large") or [],
+                                 max_size_mib=int(b.get("max_size_mib") or 512))
+                try:
+                    job = JOBS.start("rescue-extract",
+                                     lambda log: rescue_extract_job(ns, log))
+                except RuntimeError as e:
+                    return self.send_json({"error": str(e)}, 400)
+                return self.send_json({"job": job.id, "to": to})
+
+            if u.path == "/api/rescue/report":
+                image = (b.get("image") or "").strip()
+                if not image or not rescue_image_ok(image):
+                    return self.send_json({"error": "镜像路径不合法"}, 400)
+                img = rescue.resolve_image(image)
+                out = rescue.sidecar(img, "report.md")
+                try:
+                    text = rescue_text(rescue.cmd_report,
+                                       rescue_args(image=img, out=out, json=None))
+                except rescue.RescueError as e:
+                    return self.send_json({"error": str(e), "code": e.code}, 400)
+                report = ""
+                if os.path.exists(out):
+                    with open(out) as f:
+                        report = f.read()
+                st = rescue.image_state(img)
+                return self.send_json({"ok": True, "path": out, "text": text,
+                                       "report": report,
+                                       "recommend": st.get("recommend")})
+
             if u.path == "/api/job/cancel":
                 job = JOBS.current
                 if not job or job.state != "running":
                     return self.send_json({"error": "当前没有运行中的任务"}, 400)
                 if getattr(job, "cancel", None) is not None:
                     job.cancel.set()
-                ex = RUNNING_EXEC.get("ex")
+                ex = RUNNING_EXEC.get("ex") or rescue.CURRENT_EXEC.get("ex")
                 killed = bool(ex and ex.terminate())
                 return self.send_json({"job": job.id, "cancel_requested": True,
                                        "killed_process": killed})
