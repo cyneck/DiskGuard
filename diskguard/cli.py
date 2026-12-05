@@ -8,10 +8,37 @@ import re
 import shutil
 import subprocess
 
-from . import __version__, cluster, isolation, repair, report, smart
+from . import __version__, cluster, isolation, repair, report, rescue, smart
 from .assess import SYMPTOMS, Assessment, assess
 from .repair import ACTIONS, Context
-from .safety import AUDIT_LOG, Executor, audit, die, logical_sector_size, require_root
+from .safety import (AUDIT_LOG, Executor, audit, confirm, die, logical_sector_size,
+                     require_root)
+
+# 评估结论属于「这块盘不该再通电硬读」的档位。命中时禁止直接挂载原盘。
+NO_DIRECT_MOUNT = ("migrate", "stop_power")
+
+
+def find_verdict(dev):
+    """该盘最近一次评估的结论，返回 (verdict, 评估文件) 或 (None, None)。"""
+    adir = os.path.abspath("assessments")
+    if not os.path.isdir(adir):
+        return None, None
+    best = None
+    for name in sorted(os.listdir(adir)):
+        if not name.endswith(".json"):
+            continue
+        path = os.path.join(adir, name)
+        try:
+            with open(path) as f:
+                data = json.load(f)
+        except (OSError, ValueError):
+            continue
+        if (data.get("snapshot") or {}).get("device") != dev:
+            continue
+        stamp = data.get("created_at") or ""
+        if best is None or stamp >= best[0]:
+            best = (stamp, data.get("verdict"), path)
+    return (best[1], best[2]) if best else (None, None)
 
 
 def load_assessment(path):
@@ -237,11 +264,27 @@ def cmd_scan_reset(args):
 
 
 def cmd_inspect(args):
-    """只读挂载分区，列出目录结构与文件类型统计。绝不写入。"""
+    """只读挂载分区，列出目录结构与文件类型统计。绝不写入。
+
+    FR-01：评估结论为 migrate / stop_power 的盘，直接挂载会被拒绝——
+    坏盘上遍历元数据会反复读同一批坏区，先把镜像做出来再挂镜像。
+    """
     require_root()
     part = args.partition
     if not os.path.exists(part):
         die(f"分区不存在: {part}")
+    disk = "/dev/" + rescue.parent_disk(part)
+    verdict, src = find_verdict(disk)
+    if verdict in NO_DIRECT_MOUNT:
+        if not args.allow_direct:
+            die(f"{disk} 最近评估结论为 {verdict}（{src}），拒绝直接挂载原盘。\n"
+                f"  该档位下反复读坏区会加速扩散，先做只读镜像：\n"
+                f"    sudo python3 diskguard.py rescue image {disk} --to rescues --apply --yes\n"
+                f"  确需直接读原盘：加 --allow-direct，并按提示手输 DESTROY")
+        if not confirm("DESTROY"):
+            die("已取消，未挂载")
+        audit(f"WARN DIRECT {disk}")
+        print(f"警告：已绕过镜像前置门禁，直接挂载 {part}（评估结论 {verdict}）")
     mp = os.path.abspath(args.mountpoint)
     os.makedirs(mp, exist_ok=True)
     mounted = _mounted_source(mp)
@@ -671,6 +714,8 @@ def build_parser():
     p.add_argument("--out", default="inspect.json")
     p.add_argument("--head", type=int, default=40)
     p.add_argument("--max-files", type=int, default=0, help="最多列多少个文件（0=全部）")
+    p.add_argument("--allow-direct", action="store_true",
+                   help="绕过镜像前置门禁直接挂源分区（危险，需手输 DESTROY）")
     p.set_defaults(func=cmd_inspect)
 
     p = sub.add_parser("unmount", help="卸载 diskguard 只读挂载点")
@@ -754,6 +799,70 @@ def build_parser():
 
     p = sub.add_parser("actions", help="列出所有修复动作")
     p.set_defaults(func=cmd_actions)
+
+    # ---------------------------------------------------------------- 数据抢救
+    # 链路：原盘只读一次 → 位镜像 → 镜像内只读挂载 → 提取 → 校验 → 报告。
+    p = sub.add_parser("rescue", help="数据抢救：位镜像 → 只读挂载 → 提取 → 报告")
+    p.set_defaults(func=lambda a: p.print_help())
+    rs = p.add_subparsers(dest="rescue_cmd")
+
+    q = rs.add_parser("image", help="位镜像：两轮 ddrescue，默认 DRY-RUN")
+    q.add_argument("dev")
+    q.add_argument("--to", default="rescues", help="镜像输出根目录")
+    q.add_argument("--retries", type=int, default=rescue.DEFAULT_RETRIES,
+                   help="第二轮坏区重试次数")
+    q.add_argument("--timeout", type=int, default=rescue.DEFAULT_TIMEOUT,
+                   help="ddrescue 单次读取超时秒数")
+    q.add_argument("--restart", action="store_true", help="删除已有镜像重来（需 --yes）")
+    q.add_argument("--bad-file", help="已知坏块表，用于交叉校验 map 是否对得上")
+    q.add_argument("--allow-mounted", action="store_true",
+                   help="允许对已挂载的盘做镜像（不推荐，会记 WARN）")
+    q.add_argument("--allow-file-source", action="store_true",
+                   help="允许源是普通文件（对镜像副本再做镜像，用于演练/复算）")
+    q.add_argument("--apply", action="store_true", help="真正读取并写镜像")
+    q.add_argument("--yes", action="store_true", help="免交互确认")
+    q.set_defaults(func=rescue.cmd_image)
+
+    q = rs.add_parser("mount", help="镜像内分区只读挂载")
+    q.add_argument("image")
+    q.add_argument("--part", type=int, help="分区号（多分区时必填）")
+    q.add_argument("--mountpoint", help="挂载点，默认 /mnt/diskguard-rescue/<tag>-pN")
+    q.set_defaults(func=rescue.cmd_mount)
+
+    q = rs.add_parser("umount", help="卸载镜像挂载并释放 loop")
+    q.add_argument("target", help="镜像路径、镜像目录或挂载点")
+    q.set_defaults(func=rescue.cmd_umount)
+
+    q = rs.add_parser("list", help="列出已有镜像与覆盖率")
+    q.add_argument("--dir", default="rescues")
+    q.set_defaults(func=rescue.cmd_list)
+
+    q = rs.add_parser("inspect", help="镜像内清单（只读）")
+    q.add_argument("image")
+    q.add_argument("--part", type=int)
+    q.add_argument("--out", help="清单输出路径，默认 <镜像目录>/manifest.json")
+    q.add_argument("--head", type=int, default=40)
+    q.add_argument("--max-files", type=int, default=0)
+    q.set_defaults(func=rescue.cmd_inspect)
+
+    q = rs.add_parser("extract", help="按清单从只读镜像提取文件（默认 DRY-RUN）")
+    q.add_argument("image")
+    q.add_argument("--manifest", required=True)
+    q.add_argument("--to", required=True, help="提取目标目录（必须是另一块盘）")
+    q.add_argument("--exts", nargs="*", default=rescue.DEFAULT_EXTS)
+    q.add_argument("--include-large", nargs="*", default=[],
+                   help="额外纳入的大文件扩展名")
+    q.add_argument("--max-size-mib", type=int, default=512)
+    q.add_argument("--head", type=int, default=40)
+    q.add_argument("--apply", action="store_true")
+    q.set_defaults(func=rescue.cmd_extract)
+
+    q = rs.add_parser("report", help="抢救报告：覆盖率 + 校验 + 建议")
+    q.add_argument("image")
+    q.add_argument("--out", help="报告路径，默认 <镜像目录>/report.md")
+    q.add_argument("--json", help="同时输出结构化 JSON")
+    q.set_defaults(func=rescue.cmd_report)
+
     return ap
 
 

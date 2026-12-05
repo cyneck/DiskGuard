@@ -34,9 +34,10 @@
 | `inspect` | 只读挂载分区并列出文件清单，输出迁移清单 | 读 |
 | `migrate` | 按扩展名/大小规则迁移关键文件并生成 SHA-256 清单 | **写**（目标盘） |
 | `verify` | 校验迁移后的 SHA-256 清单 | 读 |
+| `rescue` | 数据抢救链路：位镜像 → 镜像内只读挂载 → 清单 → 提取 → 报告 | 读原盘 / **写**目标盘 |
 | `audit` | 查看操作审计日志 | 读 |
 
-另有 `plan`、`report`、`repair`、`apply-plan`、`reread`、`unmount`、`scan-status`、`scan-reset`、`checksum`、`actions` 等辅助子命令，`python3 diskguard.py --help` 查看全量 22 个。
+另有 `plan`、`report`、`repair`、`apply-plan`、`reread`、`unmount`、`scan-status`、`scan-reset`、`checksum`、`actions` 等辅助子命令，共 23 个主命令；`rescue` 下另有 `image`/`mount`/`umount`/`list`/`inspect`/`extract`/`report` 7 个动作。`python3 diskguard.py --help` 查看全量。
 
 **处置策略**（`fix --strategy`）：
 
@@ -67,7 +68,9 @@ sudo apt install smartmontools e2fsprogs gdisk gddrescue util-linux \
                  dosfstools exfatprogs ntfs-3g xfsprogs btrfs-progs
 ```
 
-按需装：`smartctl`(smartmontools) · `badblocks`(e2fsprogs) · `sgdisk`(gdisk) · `ddrescue`(gddrescue) · `lsblk`/`blockdev`(util-linux) · `mkfs.vfat`(dosfstools) · `mkfs.exfat`(exfatprogs) · `mkfs.ntfs`/`ntfsfix`(ntfs-3g) · `mkfs.xfs`(xfsprogs) · `mkfs.btrfs`(btrfs-progs)。
+按需装：`smartctl`(smartmontools) · `badblocks`(e2fsprogs) · `sgdisk`(gdisk) · `ddrescue`/`ddrescuelog`(gddrescue) · `losetup`/`lsblk`/`blockdev`(util-linux) · `mkfs.vfat`(dosfstools) · `mkfs.exfat`(exfatprogs) · `mkfs.ntfs`/`ntfsfix`(ntfs-3g) · `mkfs.xfs`(xfsprogs) · `mkfs.btrfs`(btrfs-progs)。
+
+数据抢救额外依赖 `ddrescue` 与 `losetup`；`photorec`/`testdisk` 只有签名雕刻需要，本期未实现，不装不影响。
 
 ### 获取与自检
 
@@ -185,12 +188,52 @@ sudo python3 diskguard.py reread /dev/sdX
 # 只读挂载分区，列出可迁移文件清单（绝不写入源盘）
 sudo python3 diskguard.py inspect /dev/sdX1 --out inspect.json --head 40
 
+# 该盘评估结论为 migrate / stop_power 时 inspect 会拒绝（先做镜像，别直接挂坏盘）
+sudo python3 diskguard.py inspect /dev/sdX1 --allow-direct   # 需再手输 DESTROY
+
 # 按规则迁移（默认 DRY-RUN，加 --apply 才复制），生成 SHA-256 清单
 sudo python3 diskguard.py migrate --manifest inspect.json --dest ~/sdb-rescue --apply
 
 # 校验迁移完整性
 sudo python3 diskguard.py verify ~/sdb-rescue ~/sdb-rescue.sha256
 ```
+
+### 数据抢救（位镜像 → 提取 → 报告）
+
+坏盘上直接 `mount` 只读也会遍历元数据、反复读同一批坏区。所以原盘只被顺序读一次，之后所有操作都在镜像上做：
+
+```bash
+# 1) 位镜像：两轮 ddrescue（先跳坏区抢数据，再有限重试），DRY-RUN → --apply
+sudo python3 diskguard.py rescue image /dev/sdX --to /mnt/big/rescues --apply --yes
+
+# 2) 看进度与覆盖率（可随时 Ctrl-C，再执行同一命令即从断点续传）
+sudo python3 diskguard.py rescue list --dir /mnt/big/rescues
+
+# 3) 镜像内分区只读挂载（losetup -r，不依赖内核 -P 分区扫描）
+sudo python3 diskguard.py rescue mount /mnt/big/rescues/<tag>/image.img --part 1
+
+# 4) 清单 → 提取（目标必须是另一块盘，默认 DRY-RUN）
+sudo python3 diskguard.py rescue inspect /mnt/big/rescues/<tag>/image.img
+sudo python3 diskguard.py rescue extract /mnt/big/rescues/<tag>/image.img \
+  --manifest /mnt/big/rescues/<tag>/manifest.json --to /mnt/big/out --apply
+
+# 5) 报告：覆盖率 + 未救回区间 + 校验结果 + 建议
+sudo python3 diskguard.py rescue report /mnt/big/rescues/<tag>/image.img
+
+# 收尾
+sudo python3 diskguard.py rescue umount /mnt/big/rescues/<tag>/image.img
+```
+
+四条硬约束：
+
+- **镜像前置**：评估结论为 `migrate` / `stop_power` 的盘，`inspect` 直接拒绝。确需直接读原盘，加 `--allow-direct` 并手输 `DESTROY`，审计记 `WARN DIRECT`。
+- **目标隔离**：镜像需 `容量 × 1.05`，提取需 `清单总大小 × 1.15`，两阶段分别校验；写到源盘上直接拒绝。
+- **只读三重**：`losetup -r` + `mount -o ro,nosuid,nodev,noexec` + `blockdev --setro`；镜像文件 `0444`、所在目录 `0700`。
+- **覆盖率可见**：未救回的字节被填零，文件系统读取照样「成功」。报告同时给出覆盖率与未救回区间（512B LBA）。
+
+**报告怎么读**：结论按覆盖率分四档——`≥99.9%` 镜像完整、可提取后退役原盘；`≥99%` 数据可用性高，但要抽样打开文件确认；`≥95%` 多数可读，重点查目录树完整性；`<95%` 停止自行操作，送专业机构。`SHA-256 mismatch=0` 只说明「镜像 → 目标」搬运无损，**不说明源数据正确**。
+
+失败分支都带错误码：无分区表 `E-RS-005`、LUKS/LVM `E-RS-006`、超级块损坏 `E-RS-011`（会给出 `e2fsck -b` 备选超级块命令）、分区号缺失 `E-RS-012`、镜像任务冲突 `E-RS-010`。完整设计与验收记录见 [docs/PRD-data-rescue.md](docs/PRD-data-rescue.md)。
 
 ### 审计
 
@@ -262,10 +305,21 @@ DiskGuard/
 │   ├── quick_plan_<tag>.json                    quick-scan 生成的方案
 │   └── fix_plan_<tag>.json                      fix 生成/实际执行的方案
 ├── inspect.json                 只读检查生成的文件清单
+├── rescues/<tag>/               数据抢救产物（默认 --to rescues）
+│   ├── image.img                位镜像（0444，只读）
+│   ├── image.img.map            ddrescue 位图，覆盖率与未救回区间的来源
+│   ├── meta.json                状态机、两轮耗时、覆盖率、坏块交叉校验结果
+│   ├── mounts.json              当前只读挂载的 loop 与挂载点
+│   ├── manifest.json            镜像内文件清单
+│   ├── sha256.txt               提取时的逐文件校验清单
+│   ├── verify.json              搬运校验结果（mismatch / skipped）
+│   └── report.md                抢救报告
 └── ~/.diskguard/audit.log       操作审计日志（用户主目录，不在仓库内）
 ```
 
 `<tag>` 由设备序列号派生，多盘并行不互相覆盖；无序列号时回退为设备名。检查点内保存的是相对路径，所以 Web UI 启动时会 `chdir` 到项目根目录，从任意位置启动都能续扫。以上运行产物均已在 `.gitignore` 中排除。
+
+`rescues/<tag>/` 目录权限 `0700`、镜像 `0444`：只有 root 能进，普通账号读不到镜像内容。这是故意的——镜像里是整盘明文，和源盘等价敏感。
 
 ---
 
@@ -275,7 +329,7 @@ DiskGuard/
 diskguard.py            启动器：python3 diskguard.py <子命令>
 diskguard_ui.py         Web UI 启动器（--port / --stop / --kill-pid）
 diskguard/
-├── cli.py              22 个子命令的参数与流程
+├── cli.py              23 个子命令的参数与流程
 ├── web.py              本地 HTTP 服务 + JSON API
 ├── ui.html             单文件前端（无构建、无 CDN 依赖）
 ├── assess.py           SMART 快照 → 五层证据 → 处置定级
@@ -283,9 +337,12 @@ diskguard/
 ├── cluster.py          坏块聚类、密度分箱、边界计算
 ├── isolation.py        分段扫描、检查点、隔离区与覆盖校验
 ├── repair.py           修复动作注册表（12 个动作）与执行
+├── rescue.py           数据抢救：位镜像、map 解析、只读挂载、提取、报告
 ├── safety.py           DRY-RUN、门禁、红线、审计、Executor
 └── report.py           文本报告渲染
+tests/test_rescue.py    抢救判定的回归测试（无依赖、不需要 root）
 tools/kill_pid.py       终止残留子进程的小工具
+docs/PRD-data-rescue.md 数据抢救产品设计（需求、状态机、错误码、验收记录）
 ```
 
 根目录的 `hdd_assess.py`、`hdd_repair.py`、`isolate_bad_sectors.py` 是最初的单文件实现，逻辑已并入 `diskguard` 包，保留作历史参考，**不建议再直接使用**（参数与安全门禁都已升级）。
@@ -299,6 +356,8 @@ tools/kill_pid.py       终止残留子进程的小工具
 - `max_parts` 硬上限为 2：屏蔽区在盘中间时，两侧空间分成两个分区；这是刻意收紧，避免碎成多块后每块都难用。
 - 坏块位置过于分散（跨越多个 MB 级区域）时，屏蔽区浪费比例会明显上升，方案 JSON 里会给出 `wasted_pct`，超过可接受阈值应改判退役。
 - 4Kn（逻辑扇区 4096）盘会被扫描前拦截。这类盘上 `badblocks` 的块号语义按逻辑扇区计数，硬套 512 B 定址会算错隔离区，所以宁可不做。
+- 数据抢救**不做签名雕刻**（`photorec` 包装，PRD 里的 M6.4）：分区表或文件系统彻底损坏时，只能手动对 `image.img` 用 photorec。也不代做 LUKS 解密与 LVM 激活，遇到直接报 `E-RS-006`。
+- **覆盖率不等于文件可用率**：未救回字节被填零，文件系统读起来是成功的。`SHA-256 mismatch=0` 只证明搬运无损，重要文件仍需人工打开确认。
 
 ---
 

@@ -7,10 +7,11 @@ quick_plan_*.json
 plan_*.json
 plan_fix_*.json
 
-# 运行态数据目录（体检记录 / 修复计划 / 巡检输出）
+# 运行态数据目录（体检记录 / 修复计划 / 巡检输出 / 抢救镜像）
 assessments/
 plans/
 inspections/
+rescues/
 *.log
 
 # Python

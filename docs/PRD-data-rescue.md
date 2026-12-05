@@ -131,18 +131,26 @@ DiskGuard 现有能力覆盖「评估 → 定位 → 隔离 → 处置」，但�
 ### 7.1 命令契约
 
 ```
-diskguard rescue image   <dev> --to <dir> [--retries 3] [--timeout 90] [--restart] [--apply] [--yes]
-diskguard rescue mount   <image> [--part N | --offset-bytes B --size-bytes S] [--mountpoint DIR]
-diskguard rescue umount  <image | mountpoint>
+diskguard rescue image   <dev> --to <dir> [--retries 3] [--timeout 90] [--restart]
+                                [--bad-file FILE] [--allow-mounted]
+                                [--allow-file-source] [--apply] [--yes]
+diskguard rescue mount   <image> [--part N] [--mountpoint DIR]
+diskguard rescue umount  <image | image目录 | mountpoint>
 diskguard rescue list    [--dir DIR]
-diskguard rescue inspect <image> [--part N] [--out FILE] [--max-files N]
-diskguard rescue extract <image> --manifest FILE --to DIR [--apply]
-diskguard rescue report  <image> [--out FILE] [--verify] [--json FILE]
+diskguard rescue inspect <image> [--part N] [--out FILE] [--max-files N] [--head N]
+diskguard rescue extract <image> --manifest FILE --to DIR
+                                [--exts ...] [--include-large ...] [--max-size-mib 512] [--apply]
+diskguard rescue report  <image> [--out FILE] [--json FILE]
 ```
 
 所有写目标盘的动作默认 DRY-RUN；`rescue mount/inspect/report` 为只读，不需要 `--apply`。
 
-> 本期实现 M6.1–M6.3 与 FR-01/14/15，共 6 个动作（`image/mount/umount/list/inspect/extract/report` 中的写盘与只读通道）。`rescue carve`（M6.4，FR-13）与「数据抢救」UI 页（M6.5，FR-16）**本期不实现**：前者依赖未安装的 `photorec`，且产出碎片文件的决策价值低；后者排在 CLI 链路稳定之后。
+实现说明（与设计的两处差异，都是实现时必要的收紧）：
+
+- **`--allow-file-source`**：源默认必须是块设备。加此参数才允许对镜像副本再做镜像，用于演练与复算覆盖率，审计记 `WARN FILE SOURCE`。没有它，`rescue image` 在 CI 里无法验证。
+- **`rescue report --verify` 未实现**：校验发生在 `rescue extract` 内（边复制边算 SHA-256，再逐文件比对），独立命令只会重复读一遍数据，对坏盘无益。
+
+> 本期实现 M6.1–M6.3 与 FR-01/14/15。`rescue carve`（M6.4，FR-13）与「数据抢救」UI 页（M6.5，FR-16）**本期不实现**：前者依赖未安装的 `photorec`，且产出碎片文件的决策价值低；后者排在 CLI 链路稳定之后。
 
 ### 7.2 功能需求清单
 
@@ -178,6 +186,12 @@ diskguard rescue report  <image> [--out FILE] [--verify] [--json FILE]
 | `E-RS-007` | 未镜像即挂载原盘 | 该盘评估结论为 X，请先镜像再操作 |
 | `E-RS-008` | 非 root 执行镜像 | 需要 root：`sudo` |
 | `E-RS-009` | map 与已知坏块表不一致 | 未救回区间未覆盖已知坏块，请核对是否同一设备 |
+| `E-RS-010` | 同一镜像已有镜像任务 | 该镜像已有任务在运行，确认无 ddrescue 后删除 `.lock` |
+| `E-RS-011` | 文件系统结构损坏，无法挂载 | 超级块已损坏；在镜像副本上 `fsck` 修复后重试，原镜像不要动 |
+| `E-RS-012` | 分区号缺失或不存在 | 镜像有 N 个分区，请用 `--part` 指定 |
+| `E-RS-013` | 提取源不是只读挂载 | 拒绝从可写挂载复制，任何对源侧的写都可能让坏区扩散 |
+
+`E-RS-011` 与 `E-RS-005` 的区分点很重要：`blkid` 认不出类型时，实现会跑一次 `fsck -n` 探测——若超级块存在但损坏，给 `E-RS-011`（副本上还有救）；若根本找不到文件系统，给 `E-RS-005`（只能雕刻）。两者混淆会让用户把"还有救"的盘直接放弃。
 
 ---
 
@@ -191,7 +205,7 @@ diskguard rescue report  <image> [--out FILE] [--verify] [--json FILE]
 | 中断安全 | 任意时刻 SIGINT，map 与 meta 均为完整状态，下次可续；不做「先删后建」 |
 | 幂等 | 同一 tag 重复 `image` = 续传；`mount` 重复执行复用已有挂载点 |
 | 并发 | 同一 tag 同一时刻仅允许一个镜像任务（锁文件 `rescues/<tag>/.lock`），冲突返回 `E-RS-004` 并提示占用 PID |
-| 兼容 | 与现有 22 个子命令共存，不改变既有默认行为；`inspect`/`migrate` 增加 `--image` 通道而非替换 |
+| 兼容 | 与现有 22 个子命令共存，不改变既有默认行为；`inspect` 增加镜像前置门禁与 `--allow-direct` 逃生舱，而非替换原行为 |
 | 隐私 | 报告只含路径与哈希，不含文件内容；输出前提示「文件名本身可能涉密」 |
 
 ---
@@ -351,9 +365,9 @@ rescues/
 
 | 版本 | 范围 | 验收标准 | 预估 |
 |---|---|---|---|
-| M6.1 | `rescue image` + meta + map 解析 + 空间/合法性校验 + 续传 | FR-02/03/04/05/06/14/15 通过；覆盖率与 `ddrescuelog -t` 一致 | 1.5 天 |
-| M6.2 | `rescue mount/umount/inspect` + 失败分支 | FR-01/07/08/09 通过；四种失败分支各自给出正确错误码 | 2 天 |
-| M6.3 | `rescue extract/report` + 校验 | FR-10/11/12 通过；报告含三选一建议 | 1.5 天 |
+| M6.1 | `rescue image` + meta + map 解析 + 空间/合法性校验 + 续传 | FR-02/03/04/05/06/14/15 通过；覆盖率与 `ddrescuelog -t` 一致 | 1.5 天 · **已实现** |
+| M6.2 | `rescue mount/umount/inspect` + 失败分支 | FR-01/07/08/09 通过；四种失败分支各自给出正确错误码 | 2 天 · **已实现** |
+| M6.3 | `rescue extract/report` + 校验 | FR-10/11/12 通过；报告含三选一建议 | 1.5 天 · **已实现** |
 | M6.4 | `rescue carve` | FR-13 通过；仅白名单类型产出 | 1 天 · **本期不做** |
 | M6.5 | Web UI「数据抢救」页 | FR-16 通过；中止/续传状态正确回显 | 2 天 · **本期不做** |
 
@@ -373,12 +387,26 @@ rescues/
 | `fsck.ntfs` | 外部工具 | **未装**（在 ntfs-3g 包内） | 并行，仅 NTFS 镜像需要 | M6.2 联调前 |
 | 一块 ≥1 TB 的可写测试盘 | 资源 | 待确认（当前主机空闲 89 GiB） | 阻塞验收 | 验收前 |
 
-### 13.3 上线后验证
+### 13.3 验收记录（2026-12-06）
 
-1. 用 1 TB 坏盘跑完整链路，记录覆盖率、耗时、提取成功率；
-2. 用健康盘构造「无坏块镜像」做正向对照：覆盖率应为 100%，报告结论应为「可继续使用」；
-3. 人为中断三次，验证每次都能续传且不重复读已救区；
-4. 审计日志完整性核对：六类事件齐备。
+真盘验收缺 ≥1 TB 空闲盘（主机仅 87.91 GiB），改用 **loop 小镜像**覆盖全部代码路径。夹具用 `sgdisk` + `mke2fs -E offset` 在用户态构造：96 MiB 镜像、GPT 双分区、各含真实文件，不需要 root 造盘。
+
+| 用例 | 输入 | 结果 |
+|---|---|---|
+| 正向全链路 | 96 MiB / 2 分区 / 9 个文件 | 镜像 100% 覆盖 → 只读挂载（`ro,nosuid,nodev,noexec`，loop 为 `(read-only)`）→ 清单 6 文件 → 提取 6/6，`diff -r` 与源目录完全一致，`mismatch=0` → 结论「可提取后退役原盘」 |
+| 覆盖率四档 | 手工 map：100% / 99.48% / 96.88% / 48.96% | 结论依次为 retire / high / medium / low，阈值边界另有单测覆盖 |
+| 无分区表 | `sgdisk -Z` 后 | `E-RS-005`，提示回退到雕刻 |
+| 超级块损坏 | 翻转 ext4 sb 校验字节 | `blkid` 返回空 → `fsck -n` 探测命中「超级块校验和不符」→ `E-RS-011`，带出 `e2fsck -b 8193` 备选超级块建议 |
+| 多分区未指定 | 2 分区 + 无 `--part` | `E-RS-012`，列出各分区容量 |
+| 空间不足 | 目标 87.91 GiB，源 1 TB | `E-RS-001`，缺口 890.18 GiB |
+| 目标=源 | `--to /dev/sdb` | `E-RS-002`，退出码非零 |
+| 续传 | 已有 map 再跑 | 命令自动去掉 `-f`，提示「将续传」 |
+| 并发锁 | 双 open + flock | `E-RS-010`；释放后可重新获取 |
+| 只读约束 | 挂载后查 `/proc/mounts` | 该行为 `ro,...`，loop 侧 `blockdev --setro` |
+
+回归测试：`python3 tests/test_rescue.py`，11 项全通过（map 五状态归并、覆盖率分母对齐、坏块交叉校验、四档阈值边界、评估结论查找、并发锁）。
+
+**未验证项**（如实记录）：真盘长时间镜像的速率与中途断电续传、LUKS/LVM 分支的实测（缺对应夹具）、提取阶段读失败跳过（需要真实坏区）。
 
 ---
 
@@ -412,33 +440,35 @@ rescues/
 
 | 需求 | 章节 | 命令/接口 | 验收用例 | 状态 |
 |---|---|---|---|---|
-| FR-01 | 7.2 | `inspect` 拦截 | 7.2 验收列 | 待开发 |
-| FR-02 | 7.2 | `rescue image` | 7.2 验收列 | 待开发 |
-| FR-03 | 7.2 / 10.2 | `rescue report` | 7.2 验收列 | 待开发 |
-| FR-04 | 7.2 | `rescue image` 预检 | 7.2 验收列 | 待开发 |
-| FR-05 | 7.2 | `rescue image` 预检 | 7.2 验收列 | 待开发 |
-| FR-06 | 7.2 / 9.2 | `rescue image` | 7.2 验收列 | 待开发 |
-| FR-07 | 7.2 | `rescue mount` | 7.2 验收列 | 待开发 |
-| FR-08 | 7.2 / 7.3 | `rescue mount` | 7.2 验收列 | 待开发 |
-| FR-09 | 7.2 | `rescue inspect` | 7.2 验收列 | 待开发 |
-| FR-10 | 7.2 | `rescue extract` | 7.2 验收列 | 待开发 |
-| FR-11 | 7.2 | `rescue extract` 收尾 | 7.2 验收列 | 待开发 |
-| FR-12 | 7.2 / 9.3 | `rescue report` | 7.2 验收列 | 待开发 |
-| FR-13 | 7.2 | `rescue carve` | 7.2 验收列 | 待开发 |
-| FR-14 | 10.3 | 全部 | 7.2 验收列 | 待开发 |
-| FR-15 | 11.2 | 全部 | 7.2 验收列 | 待开发 |
-| FR-16 | 7.2 | UI 抢救页 | 7.2 验收列 | 待开发 |
+| FR-01 | 7.2 | `inspect` 拦截 | 7.2 验收列 | 已实现（loop 验收） |
+| FR-02 | 7.2 | `rescue image` | 7.2 验收列 | 已实现（loop 验收） |
+| FR-03 | 7.2 / 10.2 | `rescue report` | 7.2 验收列 | 已实现（loop 验收） |
+| FR-04 | 7.2 | `rescue image` 预检 | 7.2 验收列 | 已实现（loop 验收） |
+| FR-05 | 7.2 | `rescue image` 预检 | 7.2 验收列 | 已实现（loop 验收） |
+| FR-06 | 7.2 / 9.2 | `rescue image` | 7.2 验收列 | 已实现（loop 验收） |
+| FR-07 | 7.2 | `rescue mount` | 7.2 验收列 | 已实现（loop 验收） |
+| FR-08 | 7.2 / 7.3 | `rescue mount` | 7.2 验收列 | 已实现（loop 验收） |
+| FR-09 | 7.2 | `rescue inspect` | 7.2 验收列 | 已实现（loop 验收） |
+| FR-10 | 7.2 | `rescue extract` | 7.2 验收列 | 已实现（loop 验收） |
+| FR-11 | 7.2 | `rescue extract` 收尾 | 7.2 验收列 | 已实现（loop 验收） |
+| FR-12 | 7.2 / 9.3 | `rescue report` | 7.2 验收列 | 已实现（loop 验收） |
+| FR-13 | 7.2 | `rescue carve` | 7.2 验收列 | 本期不做（M6.4） |
+| FR-14 | 10.3 | 全部 | 7.2 验收列 | 已实现（loop 验收） |
+| FR-15 | 11.2 | 全部 | 7.2 验收列 | 已实现（loop 验收） |
+| FR-16 | 7.2 | UI 抢救页 | 7.2 验收列 | 本期不做（M6.5） |
 
 ### 15.2 与现有模块的接入点
 
-| 位置 | 改动 |
-|---|---|
-| `diskguard/cli.py` | 新增 `rescue` 子命令组与 8 个动作；`inspect`/`migrate` 增加镜像源通道 |
-| `diskguard/web.py` | 新增 `/api/rescue/*` 接口；扩展 `device_state` 返回镜像状态 |
-| `diskguard/ui.html` | 新增「数据抢救」面板 |
-| `diskguard/repair.py` | `backup` 动作保留，内部改为调用 rescue 实现，避免两套 ddrescue 代码 |
-| `diskguard/safety.py` | 新增 rescue 专用门禁校验函数；镜像 `O_RDONLY` 断言 |
-| `README.md` | 增加「数据抢救」章节，修正「不做数据恢复」表述为「不做物理层恢复，提供只读抢救链路」 |
+| 位置 | 设计意图 | 实际落地 |
+|---|---|---|
+| `diskguard/rescue.py`（新增） | 抢救链路核心 | 全部实现：设备身份、目标校验、map 解析、覆盖率对齐、镜像/挂载/清单/提取/报告 |
+| `diskguard/cli.py` | 新增 `rescue` 子命令组与 8 个动作；`inspect` 增加镜像前置门禁 | 注册 7 个动作（无 carve）；`inspect` 对 `migrate`/`stop_power` 盘拒绝并保留 `--allow-direct` + 手输 `DESTROY` |
+| `tests/test_rescue.py`（新增） | — | 11 项纯函数回归，无第三方依赖、不需要 root |
+| `diskguard/web.py` | 新增 `/api/rescue/*` 接口 | **未改**（M6.5 本期不做），CLI 先稳定 |
+| `diskguard/ui.html` | 新增「数据抢救」面板 | **未改**（M6.5） |
+| `diskguard/repair.py` | `backup` 动作内部改为调用 rescue，避免两套 ddrescue 代码 | **未改，有意保留**：`repair backup` 是评估流程里的轻量动作（两个路径参数、无 meta），`rescue image` 是完整链路（tag 目录、meta、覆盖率、交叉校验、锁）。硬合并会让 backup 被迫依赖 rescue 的目录约定。README 已写清两者关系 |
+| `diskguard/safety.py` | 新增 rescue 专用门禁函数 | 复用现有 `Executor`/`audit`/`preflight`，未加新函数；镜像只读靠 `chmod 0444` + `blockdev --setro` |
+| `README.md` | 增加「数据抢救」章节，修正「不做数据恢复」表述 | 已改：改为「不做物理层恢复 + 提供只读抢救链路」，并链接本文档 |
 
 ### 15.3 参考与依据
 
